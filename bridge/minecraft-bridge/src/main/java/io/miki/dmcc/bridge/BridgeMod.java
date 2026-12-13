@@ -44,10 +44,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Stream;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static net.minecraft.commands.Commands.literal;
 import static net.minecraft.commands.Commands.argument;
@@ -67,6 +71,10 @@ public final class BridgeMod implements ModInitializer {
     private volatile BridgeSettings appliedSettings;
     private volatile String serverId;
     private long metricTickCounter;
+    private long metricWindowStart;
+    private int metricWindowTicks;
+    private double measuredTps = Double.NaN;
+    private final AtomicBoolean startupAnnouncementQueued = new AtomicBoolean();
     private final Map<String, PendingPlayer> pendingLinkPlayers = new ConcurrentHashMap<>();
     private final CommandEchoSuppressor commandEchoes = new CommandEchoSuppressor();
     private final SourceCommandTracker sourceCommands = new SourceCommandTracker();
@@ -100,6 +108,17 @@ public final class BridgeMod implements ModInitializer {
     private volatile long pendingRequestTtlMillis = 120_000;
     private volatile int gracefulShutdownTimeoutMillis = 1_500;
     private ScheduledExecutorService statsWorker = createStatsWorker();
+    private ExecutorService logWorker = createLogWorker();
+
+    private static ExecutorService createLogWorker() {
+        return new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(8), task -> {
+            Thread thread = new Thread(task, "dmcc-console-log");
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+    private record LogCursor(BridgeClient peer, String fileId, long offset, int finalBytes) { }
+    private volatile LogCursor lastLogCursor;
     private java.util.concurrent.ScheduledFuture<?> officialLanguageTask;
 
     private static ScheduledExecutorService createStatsWorker() {
@@ -122,7 +141,7 @@ public final class BridgeMod implements ModInitializer {
                 refreshTranslations();
             }
         });
-        ServerLifecycleEvents.SERVER_STOPPING.register(server -> stopRuntime());
+        ServerLifecycleEvents.SERVER_STOPPED.register(this::stopRuntime);
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             checkFrozenPlayers(server);
             publishMetricsOnTick(server);
@@ -158,7 +177,6 @@ public final class BridgeMod implements ModInitializer {
             freezeOnJoin(handler.getPlayer());
             relayPlayerEvent("player_join", handler.getPlayer());
         });
-        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> handlePlayerDisconnect(handler.getPlayer()));
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> dispatcher.register(
             literal("dmcc")
                 .then(literal("link").executes(context -> requestLink(
@@ -233,6 +251,7 @@ public final class BridgeMod implements ModInitializer {
         if (statsWorker.isShutdown()) {
             statsWorker = createStatsWorker();
         }
+        if (logWorker.isShutdown()) logWorker = createLogWorker();
         Path configPath = FabricLoader.getInstance().getConfigDir().resolve("minecraft-bridge.properties");
         try (var reader = Files.newBufferedReader(configPath)) {
             BridgeSettings settings = BridgeSettings.fromReader(reader);
@@ -473,7 +492,7 @@ public final class BridgeMod implements ModInitializer {
                     "DMCC synchronized {} managed linked-player operator records", result.updated()
                 );
                 if (envelope.requestId() != null) {
-                    sendRequired(new ProtocolEnvelope(
+                    sendRequired(client, new ProtocolEnvelope(
                         1, "op_sync_response", envelope.serverId(), envelope.requestId(),
                         Map.of("ok", result.failed() == 0,
                             "updated", result.updated(), "failed", result.failed())
@@ -806,14 +825,14 @@ public final class BridgeMod implements ModInitializer {
             || !(rawSender instanceof String senderName)
             || !senderName.matches("[A-Za-z0-9_]{3,16}")
             || message == null) {
-            sendPrivateResult(envelope, false);
+            sendPrivateResult(client, envelope, false);
             return;
         }
         final UUID uuid;
         try {
             uuid = UUID.fromString(uuidText);
         } catch (IllegalArgumentException invalid) {
-            sendPrivateResult(envelope, false);
+            sendPrivateResult(client, envelope, false);
             return;
         }
         server.execute(() -> {
@@ -826,13 +845,13 @@ public final class BridgeMod implements ModInitializer {
                     "[DMCC private Discord] <" + senderName + "> " + message
                 ));
             }
-            sendPrivateResult(envelope, delivered);
+            sendPrivateResult(client, envelope, delivered);
         });
     }
 
-    private void sendPrivateResult(ProtocolEnvelope request, boolean ok) {
+    private void sendPrivateResult(BridgeClient client, ProtocolEnvelope request, boolean ok) {
         if (request.requestId() == null) return;
-        sendRequired(new ProtocolEnvelope(
+        sendRequired(client, new ProtocolEnvelope(
             1, "minecraft_private_response", request.serverId(), request.requestId(),
             Map.of("ok", ok)
         ), "private message delivery status");
@@ -879,19 +898,35 @@ public final class BridgeMod implements ModInitializer {
         ));
     }
 
-    /** Sample cached game-server timing only once per 300 ticks, never perform network I/O here. */
+    /** Sample elapsed time over 20 ticks and publish telemetry once per 300 ticks. */
     private void publishMetricsOnTick(MinecraftServer server) {
+        if (metricWindowStart == 0L || ++metricWindowTicks == 20) {
+            long now = System.nanoTime();
+            if (metricWindowStart != 0L && now > metricWindowStart) {
+                measuredTps = metricWindowTicks * 1_000_000_000.0 / (now - metricWindowStart);
+            }
+            metricWindowStart = now;
+            metricWindowTicks = 0;
+        }
         BridgeRuntime active = runtime;
         if (active == null || serverId == null || ++metricTickCounter < 300) return;
         metricTickCounter = 0L;
         try {
             active.publishEvent(new ProtocolEnvelope(
                 1, "server_metrics", serverId, null,
-                MetricSnapshot.from(server.getAverageTickTimeNanos() / 1_000_000.0, server.getPlayerCount(), server.getMaxPlayers())
+                MetricSnapshot.from(server.getAverageTickTimeNanos() / 1_000_000.0,
+                    server.getPlayerCount(), server.getMaxPlayers(), statusTps(server))
             ));
         } catch (IllegalArgumentException invalid) {
             LOGGER.debug("Unable to capture Minecraft server timing: {}", invalid.getMessage());
         }
+    }
+
+    private double statusTps(MinecraftServer server) {
+        var tickRate = server.tickRateManager();
+        if (tickRate.isFrozen() || server.isPaused()) return 0;
+        double target = Math.min(20.0, tickRate.tickrate());
+        return Double.isNaN(measuredTps) ? target : Math.min(target, measuredTps);
     }
 
     /** Observe an explicitly public /tellraw command without changing vanilla delivery. */
@@ -937,9 +972,14 @@ public final class BridgeMod implements ModInitializer {
     private void relayPlayerEvent(String type, ServerPlayer player) {
         if (runtime == null || serverId == null) return;
         if (!runtime.publishEvent(new ProtocolEnvelope(1, type, serverId, null,
-                Map.of("minecraft_uuid", player.getStringUUID(), "player_name", player.getName().getString())))) {
+                Map.of("minecraft_uuid", player.getStringUUID(), "player_name", player.getName().getString(),
+                    "fake", isCarpetFakePlayer(player))))) {
             LOGGER.debug("DMCC {} skipped because the Bridge is offline", type);
         }
+    }
+
+    private static boolean isCarpetFakePlayer(ServerPlayer player) {
+        return player.getClass().getName().equals("carpet.patches.EntityPlayerMPFake");
     }
 
     /**
@@ -1097,6 +1137,7 @@ public final class BridgeMod implements ModInitializer {
             if (live == null || !live.isCurrentConnection(client)) return;
             DmccRconConsoleSource source = new DmccRconConsoleSource(server);
             int result;
+            boolean ok = true;
             try {
                 String normalized = command.startsWith("/") ? command.substring(1) : command;
                 result = server.getCommands().getDispatcher().execute(
@@ -1104,11 +1145,12 @@ public final class BridgeMod implements ModInitializer {
                     buildCommandSource(server, source, opLevel)
                 );
             } catch (CommandSyntaxException exception) {
+                ok = false;
                 result = 0;
                 source.sendSystemMessage(Component.literal(exception.getMessage()));
             }
-            sendRequired(new ProtocolEnvelope(1, "command_response", envelope.serverId(), envelope.requestId(),
-                Map.of("output", source.getCommandResponse(), "result", result)), "command response");
+            sendRequired(client, new ProtocolEnvelope(1, "command_response", envelope.serverId(), envelope.requestId(),
+                Map.of("output", source.getCommandResponse(), "result", result, "ok", ok)), "command response");
         });
     }
 
@@ -1147,16 +1189,31 @@ public final class BridgeMod implements ModInitializer {
         if (envelope.requestId() == null) return;
         server.execute(() -> {
             BridgeRuntime active = runtime;
-            if (active == null) return;
+            if (active == null || !active.isCurrentConnection(client)) return;
             Map<String, Object> response = new LinkedHashMap<>();
             response.put("online_players", server.getPlayerCount());
             response.put("max_players", server.getMaxPlayers());
-            response.put("player_names", server.getPlayerList().getPlayers().stream()
+            var players = server.getPlayerList().getPlayers();
+            response.put("player_names", players.stream()
                 .map(player -> player.getName().getString()).toList());
+            response.put("players", players.stream().limit(100).map(player -> {
+                boolean fake = isCarpetFakePlayer(player);
+                return Map.of(
+                    "name", player.getName().getString(),
+                    "latency_ms", fake ? 0 : Math.max(0, player.connection.latency()),
+                    "fake", fake
+                );
+            }).toList());
+            double mspt = server.getAverageTickTimeNanos() / 1_000_000.0;
+            response.put("mspt", mspt);
+            response.put("tps", statusTps(server));
+            Runtime jvm = Runtime.getRuntime();
+            response.put("memory_used_bytes", jvm.totalMemory() - jvm.freeMemory());
+            response.put("memory_max_bytes", jvm.maxMemory());
             response.put("minecraft_version", server.getServerVersion());
             response.put("motd", server.getMotd());
             response.putAll(ServerInfoDiagnostics.from(active));
-            sendRequired(new ProtocolEnvelope(
+            sendRequired(client, new ProtocolEnvelope(
                 1, "server_info_response", envelope.serverId(), envelope.requestId(), Map.copyOf(response)
             ), "server info response");
         });
@@ -1170,7 +1227,7 @@ public final class BridgeMod implements ModInitializer {
             var commandSource = buildCommandSource(server, new DmccRconConsoleSource(server), opLevel);
             var parsed = server.getCommands().getDispatcher().parse(input, commandSource);
             server.getCommands().getDispatcher().getCompletionSuggestions(parsed).thenAccept(suggestions -> {
-                sendRequired(new ProtocolEnvelope(1, "autocomplete_response", envelope.serverId(), envelope.requestId(),
+                sendRequired(client, new ProtocolEnvelope(1, "autocomplete_response", envelope.serverId(), envelope.requestId(),
                     Map.of("suggestions", suggestions.getList().stream().map(suggestion -> suggestion.getText()).toList())),
                     "autocomplete response");
             });
@@ -1180,30 +1237,43 @@ public final class BridgeMod implements ModInitializer {
     private void handleLogRequest(MinecraftServer server, BridgeClient client, ProtocolEnvelope envelope) {
         if (envelope.requestId() == null || !"latest.log".equals(envelope.data().get("name"))) return;
         Path logPath = server.getServerDirectory().resolve("logs").resolve("latest.log").normalize();
-        statsWorker.execute(() -> {
-            try {
-                if (envelope.data().containsKey("offset")) {
-                    Object rawOffset = envelope.data().get("offset");
-                    Object rawFileId = envelope.data().get("file_id");
-                    if (!(rawOffset instanceof Number number) || !(rawFileId instanceof String fileId)
-                        || fileId.length() > 64) return;
-                    long offset = number.longValue();
-                    if (offset < -1L || number.doubleValue() != (double) offset) return;
-                    var chunk = LogTailReader.readChunk(logPath, offset, fileId, 1024);
-                    sendRequired(new ProtocolEnvelope(1, "log_response", envelope.serverId(), envelope.requestId(),
-                        Map.of("content", chunk.content(), "file_id", chunk.fileId(),
-                            "next_offset", chunk.nextOffset())), "log cursor response");
-                } else {
-                    String content = LogTailReader.read(logPath, 131_072);
-                    if (content.length() > 32_768) content = content.substring(content.length() - 32_768);
-                    sendRequired(new ProtocolEnvelope(1, "log_response", envelope.serverId(), envelope.requestId(),
-                        Map.of("content", content)), "log response");
-                }
-            } catch (IOException exception) {
-                sendRequired(new ProtocolEnvelope(1, "log_response", envelope.serverId(), envelope.requestId(),
-                    Map.of("error", "latest.log is unavailable")), "log error response");
+        try {
+            logWorker.execute(() -> readAndSendLog(client, envelope, logPath));
+        } catch (RejectedExecutionException exception) {
+            sendRequired(client, new ProtocolEnvelope(1, "log_response", envelope.serverId(), envelope.requestId(),
+                Map.of("error", "console log worker is busy")), "log busy response");
+        }
+    }
+
+    private void readAndSendLog(BridgeClient client, ProtocolEnvelope envelope, Path logPath) {
+        BridgeRuntime active = runtime;
+        if (active == null || !active.isCurrentConnection(client)) return;
+        try {
+            if (envelope.data().containsKey("offset")) {
+                Object rawOffset = envelope.data().get("offset");
+                Object rawFileId = envelope.data().get("file_id");
+                if (!(rawOffset instanceof Number number) || !(rawFileId instanceof String fileId)
+                    || fileId.length() > 64) return;
+                long offset = number.longValue();
+                if (offset < -1L || number.doubleValue() != (double) offset) return;
+                var chunk = LogTailReader.readChunk(logPath, offset, fileId, 1024);
+                Object rawFinalBytes = envelope.data().get("final_max_bytes");
+                int finalBytes = rawFinalBytes instanceof Number limit
+                    ? Math.clamp(limit.longValue(), 0, 16_384) : 0;
+                lastLogCursor = new LogCursor(client, chunk.fileId(), chunk.startOffset(), finalBytes);
+                sendRequired(client, new ProtocolEnvelope(1, "log_response", envelope.serverId(), envelope.requestId(),
+                    Map.of("content", chunk.content(), "file_id", chunk.fileId(),
+                        "next_offset", chunk.nextOffset())), "log cursor response");
+            } else {
+                String content = LogTailReader.read(logPath, 131_072);
+                if (content.length() > 32_768) content = content.substring(content.length() - 32_768);
+                sendRequired(client, new ProtocolEnvelope(1, "log_response", envelope.serverId(), envelope.requestId(),
+                    Map.of("content", content)), "log response");
             }
-        });
+        } catch (IOException exception) {
+            sendRequired(client, new ProtocolEnvelope(1, "log_response", envelope.serverId(), envelope.requestId(),
+                Map.of("error", "latest.log is unavailable")), "log error response");
+        }
     }
 
     /**
@@ -1260,13 +1330,13 @@ public final class BridgeMod implements ModInitializer {
                         }
                     }
                 }
-                sendRequired(new ProtocolEnvelope(1, "stats_response", envelope.serverId(), envelope.requestId(), Map.of(
+                sendRequired(client, new ProtocolEnvelope(1, "stats_response", envelope.serverId(), envelope.requestId(), Map.of(
                     "stat_type", statType,
                     "stat", stat,
                     "entries", entries
                 )), "stats response");
         } catch (IOException exception) {
-                sendRequired(new ProtocolEnvelope(1, "stats_response", envelope.serverId(), envelope.requestId(), Map.of(
+                sendRequired(client, new ProtocolEnvelope(1, "stats_response", envelope.serverId(), envelope.requestId(), Map.of(
                         "stat_type", statType,
                         "stat", stat,
                         "entries", List.of(),
@@ -1291,17 +1361,42 @@ public final class BridgeMod implements ModInitializer {
             ? value.getAsInt() : 0;
     }
 
-    private void stopRuntime() {
+    private Map<String, Object> finalLog(MinecraftServer server, LogCursor cursor) {
+        try {
+            Path logPath = server.getServerDirectory().resolve("logs").resolve("latest.log");
+            var chunk = LogTailReader.readFinalChunk(logPath, cursor.offset(), cursor.fileId(), cursor.finalBytes());
+            if (!chunk.content().isEmpty()) {
+                return Map.of("console_tail", Map.of(
+                    "content", chunk.content(), "file_id", chunk.fileId(),
+                    "start_offset", chunk.startOffset(), "next_offset", chunk.nextOffset()
+                ));
+            }
+        } catch (IOException exception) {
+            LOGGER.warn("DMCC could not read the final console log", exception);
+        }
+        return Map.of();
+    }
+
+    private void stopRuntime(MinecraftServer server) {
         if (runtime != null) {
+            LogCursor cursor = lastLogCursor;
+            lastLogCursor = null;
+            boolean includeTail = cursor != null && cursor.finalBytes() != 0
+                && runtime.isCurrentConnection(cursor.peer());
             ProtocolEnvelope stopping = new ProtocolEnvelope(
-                1, "server_stopping", serverId, null, Map.of()
+                1, "server_stopping", serverId, null, includeTail ? finalLog(server, cursor) : Map.of()
             );
-            if (!runtime.closeGracefully(stopping, Duration.ofMillis(gracefulShutdownTimeoutMillis))) {
+            if (!runtime.closeGracefully(stopping, Duration.ofMillis(gracefulShutdownTimeoutMillis),
+                includeTail ? cursor.peer() : null)) {
                 LOGGER.warn("DMCC server_stopping was not delivered before shutdown");
             }
             runtime = null;
         }
         metricTickCounter = 0L;
+        metricWindowStart = 0L;
+        metricWindowTicks = 0;
+        measuredTps = Double.NaN;
+        startupAnnouncementQueued.set(false);
         appliedSettings = null;
         requireLinking = false;
         opSyncEnabled = false;
@@ -1327,6 +1422,7 @@ public final class BridgeMod implements ModInitializer {
         if (officialLanguageTask != null) officialLanguageTask.cancel(true);
         officialLanguageTask = null;
         statsWorker.shutdownNow();
+        logWorker.shutdownNow();
     }
 
     private List<Map<String, String>> fabricModInventory() {
@@ -1338,22 +1434,31 @@ public final class BridgeMod implements ModInitializer {
 
     private void sendServerStarted(MinecraftServer server) {
         BridgeRuntime active = runtime;
-        if (active == null || serverId == null) return;
+        if (active == null || serverId == null || !startupAnnouncementQueued.compareAndSet(false, true)) return;
         active.sendRequired(new ProtocolEnvelope(1, "server_started", serverId, null, Map.of(
                 "motd", server.getMotd(),
                 "minecraft_version", server.getServerVersion(),
                 "mods", fabricModInventory()
             ))).whenComplete((ignored, failure) -> {
-                if (failure != null) LOGGER.debug("DMCC server_started skipped because the Bridge is offline", failure);
+                if (failure != null) {
+                    startupAnnouncementQueued.set(false);
+                    LOGGER.debug("DMCC server_started skipped because the Bridge is offline", failure);
+                }
             });
     }
 
-    private void sendRequired(ProtocolEnvelope envelope, String description) {
+    private void sendRequired(BridgeClient client, ProtocolEnvelope envelope, String description) {
         BridgeRuntime active = runtime;
-        if (active == null) return;
-        active.sendRequired(envelope).whenComplete((ignored, failure) -> {
+        if (active == null || !active.isCurrentConnection(client)) return;
+        active.sendRequired(envelope, client).whenComplete((ignored, failure) -> {
             if (failure != null) LOGGER.warn("Unable to return DMCC {}", description, failure);
         });
+    }
+
+    /** Called after Minecraft removes a real or simulated player from its player list. */
+    public static void onPlayerRemoved(ServerPlayer player) {
+        BridgeMod active = activeInstance;
+        if (active != null) active.handlePlayerDisconnect(player);
     }
 
     private void handlePlayerDisconnect(ServerPlayer player) {

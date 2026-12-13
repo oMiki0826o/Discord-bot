@@ -52,11 +52,11 @@ class CommandCatalog:
         CommandSpec("update", -1),
         CommandSpec("console", 0, 1, True, frozenset({DmccMode.SINGLE_SERVER, DmccMode.STANDALONE})),
         CommandSpec("execute", -1, 2, True, frozenset({DmccMode.STANDALONE})),
-        CommandSpec("link", 0, modes=frozenset({DmccMode.SINGLE_SERVER, DmccMode.STANDALONE, DmccMode.MULTI_SERVER_CLIENT})),
+        CommandSpec("link", -1, 1),
         CommandSpec("links", 4, modes=frozenset({DmccMode.SINGLE_SERVER, DmccMode.STANDALONE})),
         CommandSpec("unlink", 0, modes=frozenset(DmccMode)),
         CommandSpec("stats", -1, 2, modes=frozenset({DmccMode.SINGLE_SERVER, DmccMode.MULTI_SERVER_CLIENT})),
-        CommandSpec("whitelist", 0, 1, modes=frozenset({DmccMode.SINGLE_SERVER, DmccMode.MULTI_SERVER_CLIENT})),
+        CommandSpec("whitelist", 0, 1),
         CommandSpec("shutdown", 4, modes=frozenset({DmccMode.STANDALONE})),
     )
 

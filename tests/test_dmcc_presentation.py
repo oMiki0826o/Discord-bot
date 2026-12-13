@@ -57,7 +57,7 @@ def test_webhook_chat_has_player_identity_and_custom_server_label() -> None:
     assert payload.content == "yap"
     assert payload.fallback_content == "[生存服] <tinglove711> yap"
     assert payload.username == "[生存服] tinglove711"
-    assert "123e4567-e89b-12d3-a456-426614174000/64" in payload.avatar_url
+    assert payload.avatar_url == "https://mc-heads.net/avatar/tinglove711.png"
     assert payload.webhook_url == _WEBHOOK
 
 
@@ -109,7 +109,7 @@ def test_default_event_uses_bold_discord_style() -> None:
     event = MinecraftEvent("player_quit", "survival", {"player_name": "Steve"})
     payload = render_message(event, settings.presentation.servers["survival"], "111")
     assert payload is not None
-    assert payload.content == "**Steve 離開了 生存服**"
+    assert payload.content == "⬅️ **Steve 離開了 生存服**"
 
 
 def test_disabled_event_returns_no_payload() -> None:

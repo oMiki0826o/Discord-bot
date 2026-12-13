@@ -36,13 +36,12 @@ dependencies {
         testImplementation files(velocityJar)
     } else {
         compileOnly "com.velocitypowered:velocity-api:${velocityApiVersion}"
+        compileOnly 'com.google.inject:guice:7.0.0'
         testImplementation "com.velocitypowered:velocity-api:${velocityApiVersion}"
     }
     // The repository ships a reviewed velocity-plugin.json resource directly.
     compileOnly 'com.google.code.gson:gson:2.11.0'
     compileOnly 'org.slf4j:slf4j-api:2.0.16'
-    compileOnly 'javax.inject:javax.inject:1'
-    testImplementation 'javax.inject:javax.inject:1'
     testImplementation 'com.google.code.gson:gson:2.11.0'
     testImplementation 'org.slf4j:slf4j-api:2.0.16'
     testImplementation platform('org.junit:junit-bom:5.11.0')
@@ -62,7 +61,7 @@ sourceSets.main.java {
 
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
-    options.release = 25
+    options.release = 21
 }
 tasks.withType(Test).configureEach { useJUnitPlatform() }
 

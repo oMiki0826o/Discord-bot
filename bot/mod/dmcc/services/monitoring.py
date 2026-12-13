@@ -49,7 +49,7 @@ class MonitorTarget:
     alert_channel_id: str | None
     topic_channel_id: str | None
     status_voice_channel_id: str | None
-    mspt_threshold: float = 45.0
+    mspt_threshold: float = 50.0
     mspt_recovery: float = 40.0
     player_count_voice_channel_id: str | None = None
 
@@ -95,7 +95,7 @@ class MonitoringConfig:
             label = options.get("label", name)
             if not isinstance(label, str) or not label.strip() or len(label) > 60:
                 raise ValueError("monitoring label must be nonempty and <=60 chars")
-            threshold = _number(options.get("mspt_threshold", 45), "mspt_threshold", 1, 2000)
+            threshold = _number(options.get("mspt_threshold", 50), "mspt_threshold", 1, 2000)
             recovery = _number(options.get("mspt_recovery", min(40, threshold - 0.1)), "mspt_recovery", 0, 1999)
             if recovery >= threshold:
                 raise ValueError("mspt_recovery must be less than mspt_threshold")
@@ -226,14 +226,16 @@ class MonitoringService:
         if metrics is None:
             self._high_since.pop(server_id, None)
             return
-        if metrics.mspt >= target.mspt_threshold:
+        if metrics.mspt > target.mspt_threshold:
             start = self._high_since.setdefault(server_id, now)
             if (
                 server_id not in self._alerting
                 and now - start >= self.config.alert_duration_seconds
                 and now - self._last_alert.get(server_id, -float("inf")) >= self.config.alert_cooldown_seconds
             ):
-                sent = await self._send_alert(target, f"**{target.label} MSPT 警告：{metrics.mspt:.1f} ms（門檻 {target.mspt_threshold:.1f} ms）**")
+                sent = await self._send_alert(
+                    target, f"[{target.label}] **伺服器 MSPT ({metrics.mspt:.2f}) 高於 {target.mspt_threshold:g}！**",
+                )
                 if sent:
                     self._alerting.add(server_id)
                     self._last_alert[server_id] = now

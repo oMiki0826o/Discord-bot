@@ -179,7 +179,7 @@ Monitoring is **disabled by default** and receives authenticated Bridge telemetr
 
 ### 跨服事件（預設啟用）
 
-新安裝或未設定此欄位時，`cross_server_relay` 預設為 `true`，並會在已驗證且已連線的 Minecraft Bridge 之間同步**聊天、玩家加入、玩家退出及死亡**。來源伺服器不會收到自己的回送事件，且公開訊息會以系統訊息形式傳到其他伺服器，避免無限循環。
+新安裝或未設定此欄位時，`cross_server_relay` 預設為 `true`。同一個 Discord 共享群組內已驗證且已連線的 Minecraft Bridge 會同步**聊天、玩家加入、玩家退出及死亡**。來源伺服器不會收到自己的回送事件，且公開訊息會以系統訊息形式傳到其他伺服器，避免無限循環。
 
 若需要轉送更多公開事件，可在 Bot 的 `settings/dmcc.json` **最外層**自訂允許清單（以下為含公開廣播的示例）：
 
@@ -220,12 +220,14 @@ Java Bridge 使用 `config/minecraft-bridge.properties` 保存**各台 Minecraft
 ```
 
 - `console_stream` **預設關閉**。啟用後由 Python 透過原有 HMAC 認證的 Bridge `log_request` 輪詢有限大小的日誌尾部；不會在第一次啟用時倒灌舊有歷史。每次最多轉送八十行，截斷過長訊息，並預設遮蔽 IP、IPv6、常見 Secret／Token／Bearer 憑證、`@everyone` 等。
-- 請將日誌頻道設為**只有可信任管理員可見**。正則遮蔽不能保證識別所有敏感資訊，因此不要把控制台日誌轉至公開頻道。**此功能只顯示日誌，不開放頻道內任意使用者執行控制台指令。** 需要操作請使用既有受權限控制的 `/dmcc console` 指令。
+- 請將日誌頻道設為**只有可信任管理員可見**。正則遮蔽不能保證識別所有敏感資訊，因此不要把控制台日誌轉至公開頻道。**此功能只顯示日誌，不開放頻道內任意使用者執行控制台指令。** 需要操作請使用受權限控制的 `/console` 指令。
 - `account_linking.max_accounts` 以 Discord ID 設定一個使用者可連結幾個 Minecraft 帳號。數值 `0` 表示沿用既有無上限行為；設定為 `1` 可比照 DMCC 的單一綁定策略，不會自動刪除舊綁定。仍使用 Minecraft 端啟動、一次性驗證碼完成綁定。
 
 ### 頭像及看板擴充
 
-若使用 Webhook，`presentation.servers.<id>.chat.avatar_url` 及 `.events.avatar_url` 可指定 HTTPS 頭像來源或 `{player}`、`{minecraft_uuid}` 模板。為避免任意外站資料要求，只允許 `mc-heads.net`、`crafatar.com` 與 Discord CDN。Minecraft UUID 不存在時，正常 Minecraft 使用者名稱可作為預設玩家頭像的查詢值。
+若使用 Webhook，`presentation.servers.<id>.chat.avatar_url` 及 `.events.avatar_url` 可指定 HTTPS 頭像來源或 `{player}`、`{minecraft_uuid}` 模板。只允許 `mc-heads.net`、`crafatar.com` 與 Discord CDN。預設沿用舊 DMCC 的 MC Heads 玩家名稱網址，有效名稱缺失時才用 UUID。頭像探測在背景執行，暫時失敗時沿用上次成功的快取。
+
+`avatar_refresh` 啟用後可選 `provider: "namemc"`。在 Fabric 登入或配置的 Velocity 登入時預載，每則 Minecraft 聊天觸發背景查詢。同一玩家有查詢正在進行時會共用該次結果。聊天使用最近一次驗證過的頭像，NameMC 查詢失敗時保留原快取，尚無快取則使用預設頭像來源。明確設定的 `chat.avatar_url` 優先。
 
 `monitoring.servers.<id>.player_count_voice_channel_id` 可指定另一個語音頻道呈現 `Players: X/Y`；原來的 `status_voice_channel_id` 繼續只顯示 Online / Offline。Bot Presence 支援三態：有在線玩家顯示 Online；有伺服器連線但無玩家時 Idle；全部離線 DND。
 
@@ -286,21 +288,24 @@ The opt-in `rich_chat: true` setting sends validated, bounded style-only segment
 ## 本分支的語言設定、手動更新與日誌重連
 
 - Discord 事件訊息的語言可在 `presentation.servers.<server_id>.locale` 設為 `zh_TW`（預設）或 `en_US`。此為本地固定模板，不會下載外部語言包；各事件的 `templates` 設定仍優先於語言預設。遊戲伺服器自行產生的死亡原文或進度標題**不會自動翻譯**，也尚未達到 DMCC v3 的動態 i18n 下載能力。
-- `/dmcc update` 可**手動**查詢官方 GitHub Releases 的穩定新版本，私密回覆給使用者；不需要啟用自動通知，且不下載或安裝任何檔案。自動通知由 `release_check.enabled` 控制。
+- Bot 的自動更新通知由 `release_check.enabled` 控制。Minecraft 端可用 `/dmcc update` 查詢新版本。
 - 在 `console_stream.enabled` 的日誌尾部輪詢中，若偵測到輪替或原始資料不連續，系統會建立新的基線、略過不能確認為新資料的片段，而不是將舊日誌重新發到 Discord。Bridge 斷線重連同樣不重播舊紀錄。這種保守策略可能略過斷線期間的訊息，尚非具備位移游標與補送機制的完整持久化串流。
 
 ### Compatibility notes (English)
 
-Set `presentation.servers.<server_id>.locale` to `zh_TW` (default) or `en_US`; custom templates override those local defaults. This does **not** claim automatic translations for game-generated advancement or death messages. `/dmcc update` checks a trusted GitHub Release URL on request without publishing a channel notification or installing software. Console polling resets its baseline across rotation/disconnection instead of replaying ambiguous history; messages during disconnection may be lost. Full original DMCC v3 feature parity remains an open review requirement.
+Set `presentation.servers.<server_id>.locale` to `zh_TW` (default) or `en_US`. Custom templates override the locale defaults. Minecraft-generated advancement and death text uses the Bridge's translation settings. Use the Minecraft-side `/dmcc update` command to check releases. Console polling follows a byte cursor, and an authenticated Fabric Bridge can send a bounded shutdown tail.
 
 ## Cursor-based console log streaming (opt-in)
 
-With `console_stream.enabled: true`, the Bot now uses an authenticated byte-offset cursor rather than repeatedly diffing the last part of `latest.log`. The Fabric Bridge returns no historical text on the first connection, then returns **only newline-terminated records**, limited to 1 KiB per poll, with a file identity and the next byte offset. The Bot atomically checkpoints each server's cursor in its ignored runtime directory (`data/dmcc/console_cursors.json`, or the directory of the configured DMCC state file).
+首次啟用若要補送目前 `latest.log` 的開服紀錄，可設定 `console_stream.read_file_history: true`。一旦已有已儲存的游標，仍會從該游標續讀。請將這個選項用於指定的管理員控制台頻道。
+
+With `console_stream.enabled: true`, the Bot uses an authenticated byte-offset cursor for `latest.log`. The first poll starts at the end by default, or at the beginning with `read_file_history: true`. The Fabric Bridge returns **only newline-terminated records**, limited to 1 KiB per poll, with a file identity and the next byte offset. The Bot atomically checkpoints each server's cursor in its ignored runtime directory (`data/dmcc/console_cursors.json`, or the directory of the configured DMCC state file).
 
 - A disconnected Minecraft Bridge does not erase the cursor. On reconnect or Bot restart, logs are read from the last committed byte offset; a Discord API error prevents cursor advancement, so the batch is retried. This provides **at-least-once delivery**; if Discord accepted a message but the cursor file could not be saved, duplicates are still possible.
+- Fabric currently closes the Bridge during `SERVER_STOPPING`, before world storage has finished closing. The console feed therefore cannot guarantee delivery of the final world-save lines.
 - Rotation is detected using the local log file identity and resumes at the start of the new file. If a single log line is longer than the read limit, the reader skips that unbounded fragment rather than leaking a partial secret or allocating an unlimited buffer; this can drop some backlog.
 - Sensitive log content remains restricted to administrator-only channels, with IP/token redaction. Common private commands recorded as console lines (such as `/msg`, `/tell`, `/login`, `/register`, and `/dmcc link`) have their arguments redacted before Discord delivery. Automated redaction is best-effort, not a guarantee that every credential is hidden. Revoke leaked credentials if they appear in logs.
-- This requires the new Fabric Bridge JAR and Python Bot to be deployed together; the old `/dmcc log` on-demand command continues to use the legacy excerpt protocol. A new Bot with an old Bridge cannot use cursor streaming.
+- Deploy the matching Fabric Bridge JAR and Python Bot to use cursor streaming.
 - **NeoForge, full upstream command interception, exact OP synchronization and login freeze are not part of this addition.** Do not consider this implementation full DMCC v3 parity.
 
 ### Console cursor streaming (English)
@@ -438,7 +443,30 @@ CI Fabric 分支採用實際 `bot.mod.dmcc.gateway.server.Gateway`，與真實 F
 
 完整說明與範例請參閱 [DMCC-FABRIC-V3-PREVIEW.md](DMCC-FABRIC-V3-PREVIEW.md) 和 [dmcc-v3-preview.json](examples/dmcc-v3-preview.json)。
 
-預覽新增：Discord ↔ Minecraft 受同意控制的私訊（`/dmcc pm`、`/dmcc dm-consent`、`/dmcc whisper`）、受權限保護的 `/dmcc broadcast`、系統／編輯／回覆模板、跨服 Minecraft 富文字、原生 NativeFormatPolicy、`/dmcc refresh` 顯示設定更新、背景官方 Mojang 語言快取。功能預設不覆寫正式 Relay，私訊與原生簽章聊天替換需明確啟用。請先在隔離測試伺服器使用。
+Discord 只註冊一個 DMCC Slash 指令 `/dmcc`。送出後即可從操作選單選「伺服器狀態」、「控制台」、「重新載入」或「白名單」。有伺服器選單時，生存服優先列出。狀態卡顯示在線玩家、延遲、Carpet 假人、TPS、MSPT 與 JVM 堆積記憶體，並可重新整理。
+
+若舊版曾在測試群組單獨註冊 `/dmcc`，使用測試 Bot 的 `DMCC_TEST_BOT_TOKEN` 執行 `python tools/cleanup_legacy_dmcc_commands.py --guild <測試群組ID>`。這會移除指定群組裡由該 Bot 註冊的舊 `/dmcc` Slash 群組。新版全域指令由 Bot 正常啟動時同步。
+
+聊天與日誌可以共用同一個頻道。Bot 和 Webhook 發送的內容不會送回 Minecraft；共用頻道的真人訊息視為聊天，控制台操作請從 `/dmcc` 選單進入。Fabric 1.21.8 在世界存檔後會盡力補送剩餘日誌，單次關服補送最多讀取 16 KiB。
+
+在 `permissions.management` 列出可管理的 Discord 成員 ID 與身分組 ID。以下範例給個別成員全域管理權限，並讓指定身分組只管理生存服。請換成實際 ID。
+
+```json
+{
+  "permissions": {
+    "management": {
+      "users": ["111111111111111111"],
+      "servers": {"survival": {"roles": ["222222222222222222"]}}
+    }
+  }
+}
+```
+
+控制台和白名單需要目標服的管理權限。控制台可執行該服的完整控制台指令。重新載入需要全域管理權限。使用代理白名單時依代理伺服器的權限判斷。Bot 擁有者具備完整管理權限。
+
+省略 `permissions.management` 的舊設定仍接受原有的等級 4 成員與角色。低等級的舊授權不會轉成完整控制台權限。
+
+需要 Discord 帳號綁定入口（包括 Minecraft 登入閘門）時，設定 `account_linking.discord_commands: true` 以在 `/dmcc` 選單顯示帳號操作。私訊選項隨 `private_messages.enabled` 啟用，預設關閉。
 
 
 初版延伸：原生 `/msg`、`/tell`、`/w` 單人私訊透過雙方 Discord 同意才允許跨平台發送，純 `@a` 作為公開 source_msg；支援來源訊息模板、Requester-only Discord 操作面板、外部安全 Link Button、Minecraft Font Glyph Aliases、Hover Spoiler 及反應移除同步。參閱 [Fabric v3 功能說明](DMCC-FABRIC-V3-PREVIEW.md)。

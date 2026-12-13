@@ -21,11 +21,16 @@ from ..protocol.models import Envelope
 
 
 PacketSender = Callable[[Envelope], Awaitable[None]]
+_RESPONSE_TYPES = {
+    "minecraft_private_message": "minecraft_private_response",
+    "op_sync_apply": "op_sync_response",
+}
 
 
 @dataclass(slots=True)
 class _PendingRequest:
     server_id: str
+    response_type: str | None
     future: asyncio.Future[dict[str, object]]
 
 
@@ -54,7 +59,10 @@ class RequestService:
             raise ValueError("server_id and packet_type must be non-empty")
         request_id = uuid.uuid4().hex
         future: asyncio.Future[dict[str, object]] = asyncio.get_running_loop().create_future()
-        self._pending[request_id] = _PendingRequest(server_id, future)
+        response_type = _RESPONSE_TYPES.get(packet_type)
+        if response_type is None and packet_type.endswith("_request"):
+            response_type = f"{packet_type.removesuffix('_request')}_response"
+        self._pending[request_id] = _PendingRequest(server_id, response_type, future)
         try:
             await self._sender(Envelope(1, packet_type, server_id, request_id, dict(data)))
             return await asyncio.wait_for(future, timeout=self._timeout_seconds)
@@ -72,7 +80,9 @@ class RequestService:
         pending = self._pending.get(request_id)
         if pending is None:
             return True
-        if pending.server_id != envelope.server_id:
+        if pending.server_id != envelope.server_id or (
+            pending.response_type is not None and envelope.type != pending.response_type
+        ):
             return False
         if not pending.future.done():
             pending.future.set_result(dict(envelope.data))

@@ -13,8 +13,47 @@ import pytest
 from bot.mod.dmcc.services.console_stream import (
     ConsoleStreamConfig,
     ConsoleStreamService,
+    _format_console_batches,
     redact_console_line,
 )
+
+
+def test_console_batches_preserve_order_and_fit_discord_limit():
+    lines = [f"[00:45:{i:02d}] [Server thread/WARN]: " + "🙂" * 200 for i in range(12)]
+    batches = _format_console_batches("\n".join(lines))
+    assert len(batches) > 1
+    assert all(len(batch.encode("utf-16-le")) // 2 <= 1900 for batch in batches)
+    assert [line for batch in batches for line in batch.splitlines()] == [
+        f"`{line}`" for line in lines
+    ]
+
+
+def test_console_history_starts_at_zero_and_checkpoints(tmp_path):
+    calls = []
+    sent = []
+
+    class Bridge:
+        async def log_chunk(self, server_id, offset, file_id):
+            calls.append((offset, file_id))
+            return {"content": "first log\n" if offset == 0 else "", "next_offset": 10, "file_id": "current"}
+
+    class Manager:
+        def get(self, server_id):
+            return object()
+
+    class Sender:
+        async def send_discord_message(self, channel, content):
+            sent.append(content)
+
+    async def scenario():
+        path = tmp_path / "cursor.json"
+        config = _settings(read_file_history=True)
+        await ConsoleStreamService(config, Bridge(), Manager(), Sender(), cursor_path=path).run_once()
+        await ConsoleStreamService(config, Bridge(), Manager(), Sender(), cursor_path=path).run_once()
+        assert calls == [(0, ""), (10, "current")]
+        assert sent == ["`first log`"]
+
+    asyncio.run(scenario())
 
 
 def _settings(**extra):
@@ -24,6 +63,50 @@ def _settings(**extra):
         "servers": {"survival": {"channel_id": "123456789012345678"}},
         **extra,
     }, {"survival"})
+
+
+def test_final_log_sends_unread_complete_lines_after_disconnect(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from bot.mod.dmcc.events import MinecraftEvent
+
+    async def scenario():
+        startup = "已啟動\n"
+        saved = "Saved all dimensions\n"
+        sender = SimpleNamespace(send_discord_message_required=AsyncMock())
+        bridge = SimpleNamespace(log_chunk=AsyncMock(return_value={
+            "content": startup, "file_id": "current", "next_offset": len(startup.encode()),
+        }))
+        service = ConsoleStreamService(
+            _settings(read_file_history=True), bridge,
+            SimpleNamespace(get=lambda _: object()), sender, cursor_path=tmp_path / "cursor.json",
+            server_labels={"survival": "生存服"},
+        )
+        await service.run_once()
+        content = startup + saved
+        event = MinecraftEvent("server_stopping", "survival", {"console_tail": {
+            "content": content, "file_id": "current", "start_offset": 0,
+            "next_offset": len(content.encode()),
+        }})
+        for _ in range(2):
+            await service.on_event(event)
+            await asyncio.gather(*service._final_tasks)
+        assert [call.args[1] for call in sender.send_discord_message_required.await_args_list] == [
+            "`[生存服] 已啟動`", "`[生存服] Saved all dimensions`",
+        ]
+        assert service._cursors["survival"]["next_offset"] == len(content.encode())
+
+        rotated = MinecraftEvent("server_stopping", "survival", {"console_tail": {
+            "content": saved, "file_id": "rotated", "start_offset": 0,
+            "next_offset": len(saved.encode()),
+        }})
+        await service.on_event(rotated)
+        await asyncio.gather(*service._final_tasks)
+        assert service._cursors["survival"]["file_id"] == "rotated"
+        assert sender.send_discord_message_required.await_count == 3
+
+    asyncio.run(scenario())
 
 
 def test_log_redaction_blocks_secrets_ips_and_mass_mentions() -> None:
@@ -69,6 +152,10 @@ def test_stream_only_sends_new_lines_and_bounds_length() -> None:
         assert "Steve" in sender.messages[0][1]
         assert "10.20.30.40" not in sender.messages[0][1]
         assert "@here" not in sender.messages[0][1]
+        assert sender.messages[0][1].splitlines() == [
+            "`Player Steve from [REDACTED]`",
+            "`[Server] [here] hello`",
+        ]
         await service.run_once()
         assert len(sender.messages) == 1
         bridge.log_text += "X" * 30_000 + "\n"

@@ -10,6 +10,7 @@ import asyncio
 import pytest
 from bot.mod.dmcc.events import MinecraftEvent
 from bot.mod.dmcc.config import DEFAULT_SETTINGS, DmccSettings, SettingsError
+from bot.mod.dmcc.repositories.state import JsonStateRepository
 from bot.mod.dmcc.services.cross_server_relay import CrossServerRelayService
 
 
@@ -24,7 +25,7 @@ def test_cross_server_join_and_death_only_when_explicitly_enabled():
         gateway = Gateway()
         service = CrossServerRelayService(
             gateway,
-            lambda: ("survival", "creative"),
+            lambda source: ("survival", "creative"),
             event_types={"player_chat", "player_join", "player_death"},
         )
         assert await service.forward(MinecraftEvent(
@@ -96,7 +97,7 @@ def test_default_join_and_quit_are_relayed_one_hop():
         gateway = Gateway()
         relay = CrossServerRelayService(
             gateway,
-            lambda: ("survival", "creative", "mirror"),
+            lambda source: ("survival", "creative", "mirror"),
             event_types=settings.cross_server_events,
         )
         assert await relay.forward(MinecraftEvent(
@@ -131,11 +132,35 @@ def test_cross_server_relay_continues_after_one_peer_disconnects():
     async def run():
         gateway = Gateway()
         service = CrossServerRelayService(
-            gateway, lambda: ("survival", "creative", "mirror"),
+            gateway, lambda source: ("survival", "creative", "mirror"),
         )
         assert await service.forward(MinecraftEvent(
             "player_chat", "survival", {"player_name": "Steve", "message": "hello"},
         ))
         assert gateway.sent == [("mirror", "[survival] <Steve> hello")]
+
+    asyncio.run(run())
+
+
+def test_cross_server_group_excludes_independent_servers(tmp_path):
+    state = JsonStateRepository(tmp_path / "state.json")
+    state.set_channel_group("123456789012345678", ("survival", "creative", "mirror"))
+    state.set_channel_mapping("isolated", "223456789012345678")
+    assert state.shared_group_members("survival") == ("survival", "creative", "mirror")
+    assert state.shared_group_members("isolated") == ()
+    assert state.shared_group_members("unmapped") == ()
+
+    delivered = []
+
+    class Gateway:
+        async def send_minecraft_message(self, server_id, message):
+            delivered.append(server_id)
+
+    async def run():
+        relay = CrossServerRelayService(Gateway(), state.shared_group_members)
+        data = {"player_name": "Steve", "message": "group check"}
+        assert await relay.forward(MinecraftEvent("player_chat", "survival", data))
+        assert not await relay.forward(MinecraftEvent("player_chat", "isolated", data))
+        assert delivered == ["creative", "mirror"]
 
     asyncio.run(run())

@@ -10,6 +10,7 @@
     "GameModeCommandMixin",
     "TellRawCommandMixin",
     "PlayerAdvancementsMixin",
+    "PlayerListMixin",
     "ServerPlayerMixin"
   ],
   "injectors": {

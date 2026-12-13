@@ -8,6 +8,8 @@ Modification():
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from functools import partial
 from typing import Any
 
 import discord
@@ -22,19 +24,18 @@ from ..services.info import InfoService
 from ..services.linking import LinkingService
 from ..services.nickname_sync import NicknameSyncService
 from ..services.mentions import MinecraftMentionService, collect_role_mention_users
-from ..services.release_updates import ReleaseUpdateService
 from ..services.private_messages import DmPrivateMessageService
 from ..services.console_stream import ConsoleStreamConfig, redact_console_line
 from ..services.dashboard import DmccDashboardView
 from ..services.rich_text import _safe_click_url
-from ..services.logs import render_log_excerpt
 from ..services.op_levels import OpLevelResolver
-from ..services.stats import render_stats_response
 from ..services.whitelist import whitelist_add_command
 from ..services.proxy_whitelist import ProxyWhitelistService
+from .menu import DmccInputModal, DmccSelectView
 
 
 _REQUEST_ERRORS = (ConnectionError, LookupError, TimeoutError, ValueError)
+_CONSOLE_PERMISSION = 4
 
 
 def render_server_info(server_id: str, response: dict[str, object]) -> str:
@@ -78,10 +79,11 @@ class DmccUserCog(commands.Cog):
         autocomplete: AutocompleteService,
         nicknames: NicknameSyncService | None = None,
         mentions: MinecraftMentionService | None = None,
-        release_updates: ReleaseUpdateService | None = None,
         private_messages: DmPrivateMessageService | None = None,
         console_config: ConsoleStreamConfig | None = None,
         proxy_whitelist: ProxyWhitelistService | None = None,
+        server_labels: Mapping[str, str] | None = None,
+        account_commands: bool = False,
     ) -> None:
         self.bot = bot
         self._relay = relay
@@ -90,28 +92,94 @@ class DmccUserCog(commands.Cog):
         self._catalog = catalog
         self._op_levels = op_levels
         self._bridge = bridge
-        self._autocomplete = autocomplete
         self._nicknames = nicknames
         self._mentions = mentions
-        self._release_updates = release_updates
         self._private_messages = private_messages
         self._console_config = console_config or ConsoleStreamConfig()
         self._proxy_whitelist = proxy_whitelist
+        self._server_labels = dict(server_labels or {})
+        self._account_commands = account_commands or private_messages is not None
 
-    dmcc_slash = app_commands.Group(name="dmcc", description="Minecraft bridge commands")
-
-    @dmcc_slash.command(name="help", description="Show DMCC commands available to you")
-    async def slash_help(self, interaction) -> None:
-        names = self._info.help_for(self._op_level(interaction))
-        await interaction.response.send_message(
-            "DMCC commands: " + ", ".join(f"`{name}`" for name in names),
-            ephemeral=True,
+    @app_commands.command(name="dmcc", description="開啟 Minecraft 伺服器操作選單")
+    async def slash_dmcc(self, interaction: discord.Interaction) -> None:
+        actions = [
+            ("查詢伺服器狀態", "info"), ("執行控制台指令", "console"),
+            ("加入白名單", "whitelist"), ("重新載入橋接設定", "reload"),
+        ]
+        if self._account_commands:
+            actions.extend([
+                ("綁定 Minecraft 帳號", "link"), ("解除帳號綁定", "unlink"),
+                ("查看使用者綁定", "links"),
+            ])
+        if self._private_messages is not None:
+            actions.extend([
+                ("傳送 Minecraft 私訊", "whisper"), ("開啟接收私訊", "dm-on"),
+                ("關閉接收私訊", "dm-off"),
+            ])
+        view = DmccSelectView(
+            interaction.user.id, self._menu_is_active, "選擇 DMCC 操作",
+            actions, self._choose_operation,
         )
+        await interaction.response.send_message("請選擇 DMCC 操作。", view=view)
 
-    @dmcc_slash.command(name="dm-consent", description="Allow linked-player private Minecraft messages to reach your Discord DMs")
+    def _menu_is_active(self) -> bool:
+        return self.bot.get_cog(self.qualified_name) is self
+
+    async def _open_modal(self, interaction, title, fields, submit) -> None:
+        await interaction.response.send_modal(DmccInputModal(
+            interaction.user.id, self._menu_is_active, title, fields, submit,
+        ))
+
+    async def _choose_operation(self, interaction, action: str) -> None:
+        if action == "reload":
+            await self.slash_reload(interaction)
+        elif action == "link" and self._account_commands:
+            await self._open_modal(interaction, "綁定 Minecraft 帳號", [("驗證碼", 32)], self.slash_link)
+        elif action == "unlink" and self._account_commands:
+            await self.slash_unlink(interaction)
+        elif action == "links" and self._account_commands:
+            await self._open_modal(interaction, "查看使用者綁定", [("Discord 使用者 ID", 20)], self.slash_links)
+        elif action in {"dm-on", "dm-off"} and self._private_messages is not None:
+            await self.slash_dm_consent(interaction, action == "dm-on")
+        elif action in {"info", "console", "whitelist", "whisper"}:
+            if action == "whitelist" and self._proxy_whitelist is not None and self._proxy_whitelist.enabled:
+                await self._choose_server(interaction, self._proxy_whitelist.server_id, action=action)
+                return
+            servers = sorted(self._servers().items(), key=lambda item: item[0] != "survival")[:25]
+            if not servers:
+                await interaction.response.send_message("目前沒有設定可選擇的伺服器。", ephemeral=True)
+                return
+            view = DmccSelectView(
+                interaction.user.id, self._menu_is_active, "選擇伺服器",
+                [(label, server_id) for server_id, label in servers],
+                partial(self._choose_server, action=action),
+            )
+            await interaction.response.send_message("請選擇目標伺服器。", view=view, ephemeral=True)
+
+    async def _choose_server(self, interaction, server_id: str, *, action: str) -> None:
+        if action == "info":
+            await self.slash_info(interaction, server_id)
+        elif action == "console":
+            async def console(submission, command):
+                await self.slash_console(submission, server_id, command)
+
+            await self._open_modal(interaction, "執行控制台指令", [("Minecraft 指令", 1024)], console)
+        elif action == "whitelist":
+            async def whitelist(submission, player_name):
+                await self.slash_whitelist(submission, server_id, player_name)
+
+            await self._open_modal(interaction, "加入白名單", [("Minecraft 玩家名稱", 16)], whitelist)
+        elif action == "whisper" and self._private_messages is not None:
+            async def whisper(submission, player_name, message):
+                await self.slash_whisper(submission, server_id, player_name, message)
+
+            await self._open_modal(
+                interaction, "傳送 Minecraft 私訊", [("Minecraft 玩家名稱", 16), ("私訊內容", 1000)], whisper,
+            )
+
     async def slash_dm_consent(self, interaction, enabled: bool) -> None:
         if self._private_messages is None:
-            await interaction.response.send_message("DMCC private messages are unavailable.", ephemeral=True)
+            await interaction.response.send_message("目前未啟用 Minecraft 私訊。", ephemeral=True)
             return
         try:
             self._private_messages.opt_in(str(interaction.user.id), enabled)
@@ -119,242 +187,161 @@ class DmccUserCog(commands.Cog):
             await interaction.response.send_message(f"DMCC consent rejected: {exc}", ephemeral=True)
             return
         await interaction.response.send_message(
-            "Private Minecraft DMs enabled for your linked account."
-            if enabled else "Private Minecraft DMs disabled for your account.",
+            "已開啟 Minecraft 私訊。"
+            if enabled else "已關閉 Minecraft 私訊。",
             ephemeral=True,
         )
 
-    @dmcc_slash.command(name="whisper", description="Send a private message to a consenting linked Minecraft player")
     async def slash_whisper(
         self, interaction, server_id: str, player_name: str, message: str,
     ) -> None:
         if self._private_messages is None:
-            await interaction.response.send_message("DMCC private messaging is unavailable.", ephemeral=True)
+            await interaction.response.send_message("目前未啟用 Minecraft 私訊。", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         delivered = await self._private_messages.from_discord(
             str(interaction.user.id), server_id, player_name, message,
         )
         await interaction.followup.send(
-            "Private Minecraft message delivered." if delivered
-            else "Private message could not be delivered (offline, no consent, or not linked).",
+            "已送出 Minecraft 私訊。" if delivered
+            else "無法送出私訊。請確認玩家在線、已綁定且同意接收。",
             ephemeral=True,
         )
 
-    @dmcc_slash.command(name="broadcast", description="Send an authorized public Discord announcement into Minecraft")
-    async def slash_broadcast(
-        self, interaction, server_id: str, message: str,
-    ) -> None:
-        if self._op_level(interaction, server_id) < 2:
+    def _servers(self) -> dict[str, str]:
+        return {
+            **self._server_labels,
+            **{server: self._server_labels.get(server, server)
+               for server in self._info.report().online_server_ids},
+        }
+
+    async def _server_card(self, server_id: str) -> discord.Embed:
+        response = await self._bridge.server_info(server_id)
+        embed = discord.Embed(
+            title=f"{self._servers().get(server_id, server_id)} · 執行狀態"[:256],
+            description="🟢 已連線",
+            color=0x57F287,
+        )
+        online = response.get("online_players", "—")
+        capacity = response.get("max_players", "—")
+        embed.add_field(
+            name=f"在線玩家（{online}/{capacity}）",
+            value=self._status_players(response), inline=False,
+        )
+        for key, label in (("tps", "伺服器 TPS"), ("mspt", "伺服器 MSPT")):
+            metric = response.get(key)
+            value = f"{metric:.2f}" if type(metric) in (int, float) and 0 <= metric <= 1e9 else "—"
+            embed.add_field(name=label, value=value)
+        used = response.get("memory_used_bytes")
+        maximum = response.get("memory_max_bytes")
+        memory = (
+            f"{used // 2**20} MB / {maximum // 2**20} MB"
+            if type(used) is int and type(maximum) is int and 0 <= used <= maximum
+            else "—"
+        )
+        embed.add_field(name="伺服器已用記憶體", value=memory)
+        if version := response.get("minecraft_version"):
+            embed.set_footer(text=f"Minecraft {version}"[:100])
+        return embed
+
+    @staticmethod
+    def _status_players(response: dict[str, object]) -> str:
+        players = response.get("players")
+        if not isinstance(players, list):
+            names = response.get("player_names")
+            players = [{"name": name} for name in names] if isinstance(names, list) else []
+        lines = []
+        remaining = 1000
+        for player in players:
+            name = player.get("name") if isinstance(player, dict) else None
+            if not isinstance(name, str) or not name.strip():
+                continue
+            latency = player.get("latency_ms")
+            ping = f"[{latency}ms] " if type(latency) is int and 0 <= latency <= 2**31 - 1 else ""
+            fake = "[假人] " if player.get("fake") is True else ""
+            line = f"{ping}{fake}{discord.utils.escape_markdown(name[:64])}"
+            remaining -= len(line) + 1
+            if remaining < 0:
+                break
+            lines.append(line)
+        total = response.get("online_players")
+        if type(total) is int and total > len(lines) and lines:
+            lines.append(f"另有 {total - len(lines)} 位玩家")
+        return "\n".join(lines) or ("目前無人在線" if total == 0 else "暫無玩家名單")
+
+    async def slash_info(self, interaction, server_id: str) -> None:
+        if server_id not in self._servers():
             await interaction.response.send_message(
-                "DMCC broadcast requires a trusted bridge operator.", ephemeral=True
+                "請從清單選擇要查詢的伺服器。", ephemeral=False,
             )
             return
-        success = await self._relay.forward_command(
-            server_id, str(getattr(interaction.user, "display_name", interaction.user)),
-            message,
-        )
-        await interaction.response.send_message(
-            "Announcement delivered to Minecraft." if success
-            else "Announcement rejected or the server is offline.",
-            ephemeral=True,
-        )
-
-    @dmcc_slash.command(name="update", description="Check for a newer Discord Minecraft Bridge release")
-    async def slash_update(self, interaction) -> None:
-        if self._release_updates is None:
-            await interaction.response.send_message(
-                "DMCC release check is unavailable.", ephemeral=True,
-            )
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        result = await self._release_updates.check_now()
-        if result is None:
-            await interaction.followup.send(
-                "No verified newer stable DMCC release was found, or GitHub is unavailable.",
-                ephemeral=True,
-            )
-            return
-        tag, url = result
+        await interaction.response.defer(ephemeral=False, thinking=True)
+        view = DmccDashboardView(interaction.user.id, server_id, self._server_card)
         await interaction.followup.send(
-            f"New DMCC release: {tag}\\n{url}\\nCheck Fabric compatibility before updating.",
-            ephemeral=True,
+            embed=await view.status(), view=view, ephemeral=False,
         )
 
-    def _dashboard(self, interaction, *, selected: str | None = None):
-        """Real Discord interactions get a private, requester-locked dashboard.
-        Lightweight test interaction objects keep the old text-only response.
-        """
-        if not isinstance(interaction, discord.Interaction):
-            return None
-
-        async def fetch_server(server_id: str) -> str:
-            response = await self._bridge.server_info(server_id)
-            return render_server_info(server_id, response)
-
-        def summary() -> str:
-            report = self._info.report()
-            online = ", ".join(report.online_server_ids) if report.online_server_ids else "none"
-            return f"DMCC online servers: {online}\nChannel mappings: {report.channel_mappings}"
-
-        report = self._info.report()
-        ids = list(report.online_server_ids)
-        if selected and selected not in ids:
-            ids.append(selected)
-        servers = tuple(dict.fromkeys(ids))
-        return DmccDashboardView(
-            interaction.user.id, servers, summary, fetch_server, selected=selected
-        )
-
-    @dmcc_slash.command(name="info", description="Show DMCC bridge status")
-    async def slash_info(self, interaction) -> None:
-        report = self._info.report()
-        online = ", ".join(report.online_server_ids) if report.online_server_ids else "none"
-        kwargs = {"view": view} if (view := self._dashboard(interaction)) else {}
-        await interaction.response.send_message(
-            f"DMCC online servers: {online}\nChannel mappings: {report.channel_mappings}",
-            ephemeral=True, **kwargs,
-        )
-
-    @dmcc_slash.command(name="server-info", description="Show live information from a connected Minecraft server")
-    async def slash_server_info(self, interaction, server_id: str) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            response = await self._bridge.server_info(server_id)
-        except _REQUEST_ERRORS as exc:
-            await interaction.followup.send(f"DMCC server info failed: {exc}", ephemeral=True)
+    async def slash_reload(self, interaction) -> None:
+        if not await self._can_manage(interaction):
+            await interaction.response.send_message("只有全域管理員可以重新載入。", ephemeral=False)
             return
-        view = self._dashboard(interaction, selected=server_id)
+        loader = getattr(self.bot, "module_loader", None)
+        if loader is None:
+            await interaction.response.send_message("目前無法重新載入橋接設定。", ephemeral=False)
+            return
+        await interaction.response.defer(ephemeral=False, thinking=True)
+        reloaded = await loader.reload("dmcc")
         await interaction.followup.send(
-            render_server_info(server_id, response), ephemeral=True,
-            **({"view": view} if view is not None else {}),
+            "已重新載入橋接設定。" if reloaded else "重新載入失敗，請查看機器人日誌。",
+            ephemeral=False,
         )
 
-    @dmcc_slash.command(name="console", description="Run a command on a connected Minecraft server")
     async def slash_console(self, interaction, server_id: str, command: str) -> None:
-        level = self._op_level(interaction, server_id)
-        if self._catalog.validate("console", level, (command,)) is not None:
+        if (
+            not await self._can_manage(interaction, server_id)
+            or self._catalog.validate("console", _CONSOLE_PERMISSION, (command,)) is not None
+        ):
             await interaction.response.send_message(
-                "DMCC console is not authorized for this account.", ephemeral=True
+                "此帳號沒有這台伺服器的控制台權限。", ephemeral=False
             )
             return
-        await self._execute(interaction, server_id, command, level, "console")
+        await self._execute(interaction, server_id, command, "console")
 
-    @dmcc_slash.command(name="execute", description="Execute a command on a named connected Minecraft server")
-    async def slash_execute(self, interaction, server_id: str, command: str) -> None:
-        level = self._op_level(interaction, server_id)
-        if self._catalog.validate("execute", level, (server_id, command)) is not None:
-            await interaction.response.send_message(
-                "DMCC execute is not authorized for this account.", ephemeral=True
-            )
-            return
-        await self._execute(interaction, server_id, command, level, "execute")
-
-    @slash_execute.autocomplete("command")
-    async def execute_command_autocomplete(self, interaction, current: str) -> list[app_commands.Choice[str]]:
-        server_id = getattr(getattr(interaction, "namespace", None), "server_id", None)
-        if not isinstance(server_id, str) or not server_id.strip() or not current.strip():
-            return []
-        try:
-            suggestions = await self._autocomplete.suggest(
-                server_id,
-                current,
-                op_level=self._op_level(interaction, server_id),
-            )
-        except _REQUEST_ERRORS:
-            return []
-        return [
-            app_commands.Choice(name=value[:100], value=value[:100])
-            for value in suggestions[:25]
-            if value
-        ]
-
-    @dmcc_slash.command(name="suggest", description="Ask Minecraft Brigadier for command suggestions")
-    async def slash_suggest(self, interaction, server_id: str, command_input: str) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            suggestions = await self._autocomplete.suggest(
-                server_id,
-                command_input,
-                op_level=self._op_level(interaction, server_id),
-            )
-        except _REQUEST_ERRORS as exc:
-            await interaction.followup.send(f"DMCC suggestions failed: {exc}", ephemeral=True)
-            return
-        output = "No suggestions."
-        if suggestions:
-            output = "Suggestions: " + ", ".join(f"`{item}`" for item in suggestions[:25])
-        await interaction.followup.send(output, ephemeral=True)
-
-    @dmcc_slash.command(name="whitelist", description="Add a Minecraft player to a connected server whitelist")
     async def slash_whitelist(self, interaction, server_id: str, player_name: str) -> None:
         permission_server_id = (
             self._proxy_whitelist.server_id
             if self._proxy_whitelist is not None and self._proxy_whitelist.enabled
             else server_id
         )
-        level = self._op_level(interaction, permission_server_id)
-        if self._catalog.validate("whitelist", level, (player_name,)) is not None:
+        if (
+            not await self._can_manage(interaction, permission_server_id)
+            or self._catalog.validate("whitelist", _CONSOLE_PERMISSION, (player_name,)) is not None
+        ):
             await interaction.response.send_message(
-                "DMCC whitelist is not authorized for this account.", ephemeral=True
+                "此帳號沒有管理白名單的權限。", ephemeral=False
             )
             return
         try:
             if self._proxy_whitelist is not None and self._proxy_whitelist.enabled:
-                await interaction.response.defer(ephemeral=True, thinking=True)
-                output = await self._proxy_whitelist.add(player_name)
-                await interaction.followup.send(output, ephemeral=True)
+                await interaction.response.defer(ephemeral=False, thinking=True)
+                await self._proxy_whitelist.add(player_name)
+                await interaction.followup.send(
+                    f"已向代理伺服器送出 `{player_name.strip()}` 的白名單新增請求。",
+                )
                 return
             command = whitelist_add_command(player_name)
-        except (ConnectionError, LookupError, TimeoutError, ValueError, RuntimeError) as exc:
+        except (ConnectionError, LookupError, TimeoutError, ValueError, RuntimeError):
             if getattr(interaction.response, "is_done", lambda: False)():
-                await interaction.followup.send(f"DMCC whitelist failed: {exc}", ephemeral=True)
+                await interaction.followup.send("無法更新白名單。請確認玩家名稱與伺服器連線。", ephemeral=False)
                 return
-            await interaction.response.send_message(f"DMCC whitelist failed: {exc}", ephemeral=True)
+            await interaction.response.send_message("無法更新白名單。請確認玩家名稱與伺服器連線。", ephemeral=False)
             return
-        await self._execute(interaction, server_id, command, level, "whitelist")
+        await self._execute(interaction, server_id, command, "whitelist")
 
-    @dmcc_slash.command(name="log", description="Read a bounded excerpt of a connected server's latest log")
-    async def slash_log(self, interaction, server_id: str) -> None:
-        if self._catalog.validate("log", self._op_level(interaction, server_id), ("latest.log",)) is not None:
-            await interaction.response.send_message(
-                "DMCC log is not authorized for this account.", ephemeral=True
-            )
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            response = await self._bridge.log(server_id)
-        except _REQUEST_ERRORS as exc:
-            await interaction.followup.send(f"DMCC log failed: {exc}", ephemeral=True)
-            return
-        content = response.get("content")
-        if not isinstance(content, str):
-            await interaction.followup.send(
-                f"DMCC log failed: {response.get('error', 'unavailable')}", ephemeral=True
-            )
-            return
-        await interaction.followup.send(render_log_excerpt(content), ephemeral=True)
-
-    @dmcc_slash.command(name="stats", description="Show a Minecraft player-stat leaderboard")
-    async def slash_stats(self, interaction, server_id: str, stat_type: str, stat: str) -> None:
-        if self._catalog.validate("stats", self._op_level(interaction, server_id), (stat_type, stat)) is not None:
-            await interaction.response.send_message(
-                "DMCC stats is not authorized for this account.", ephemeral=True
-            )
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            output = render_stats_response(await self._bridge.stats(server_id, stat_type, stat))
-        except _REQUEST_ERRORS as exc:
-            await interaction.followup.send(f"DMCC stats failed: {exc}", ephemeral=True)
-            return
-        await interaction.followup.send(output, ephemeral=True)
-
-    @dmcc_slash.command(name="link", description="Link your Discord account using a Minecraft-generated code")
     async def slash_link(self, interaction, code: str) -> None:
         if self._catalog.validate("link", self._op_level(interaction), (code,)) is not None:
             await interaction.response.send_message(
-                "DMCC link is not authorized for this account.", ephemeral=True
+                "此帳號無法綁定 Minecraft 帳號。", ephemeral=True
             )
             return
         try:
@@ -364,36 +351,37 @@ class DmccUserCog(commands.Cog):
             return
         if account is None:
             await interaction.response.send_message(
-                "DMCC link code is invalid or expired.", ephemeral=True
+                "驗證碼無效或已逾期。", ephemeral=True
             )
             return
         await interaction.response.send_message(
-            f"Linked Minecraft account `{account.minecraft_name}`.", ephemeral=True
+            f"已綁定 Minecraft 帳號 `{account.minecraft_name}`.", ephemeral=True
         )
         if self._nicknames is not None:
             await self._nicknames.sync_user(str(interaction.user.id))
 
-    @dmcc_slash.command(name="unlink", description="Unlink all of your Minecraft accounts")
     async def slash_unlink(self, interaction) -> None:
         removed = self._linking.unlink_discord(str(interaction.user.id))
-        message = "No linked Minecraft accounts found."
+        message = "找不到已綁定的 Minecraft 帳號。"
         if removed:
-            message = f"Unlinked {removed} Minecraft account(s)."
+            message = f"已解除 {removed} 個 Minecraft 帳號的綁定。"
         await interaction.response.send_message(message, ephemeral=True)
         if removed and self._nicknames is not None:
             await self._nicknames.sync_user(str(interaction.user.id))
 
-    @dmcc_slash.command(name="links", description="List linked Minecraft accounts for a Discord user")
     async def slash_links(self, interaction, discord_user_id: str) -> None:
-        if self._catalog.validate("links", self._op_level(interaction), ()) is not None:
+        if (
+            not await self._can_manage(interaction)
+            or self._catalog.validate("links", _CONSOLE_PERMISSION, ()) is not None
+        ):
             await interaction.response.send_message(
-                "DMCC links is not authorized for this account.", ephemeral=True
+                "此帳號沒有查看他人綁定資料的權限。", ephemeral=True
             )
             return
         accounts = self._linking.links_for_discord(discord_user_id)
         if not accounts:
             await interaction.response.send_message(
-                "No linked Minecraft accounts found.", ephemeral=True
+                "找不到已綁定的 Minecraft 帳號。", ephemeral=True
             )
             return
         lines = "\n".join(
@@ -401,7 +389,7 @@ class DmccUserCog(commands.Cog):
             for account in accounts
         )
         await interaction.response.send_message(
-            f"Linked accounts for `{discord_user_id}`:\n{lines}", ephemeral=True
+            f"`{discord_user_id}` 已綁定的 Minecraft 帳號\n{lines}", ephemeral=True
         )
 
     @commands.Cog.listener()
@@ -417,6 +405,9 @@ class DmccUserCog(commands.Cog):
     @commands.Cog.listener()
     async def on_message(self, message: Any) -> None:
         channel_id = getattr(getattr(message, "channel", None), "id", None)
+        author = getattr(message, "author", None)
+        if getattr(message, "webhook_id", None) is not None or getattr(author, "bot", False):
+            return
         system_checker = getattr(message, "is_system", None)
         if channel_id is not None and callable(system_checker) and system_checker():
             text = getattr(message, "system_content", None)
@@ -424,12 +415,13 @@ class DmccUserCog(commands.Cog):
                 str(channel_id), text if isinstance(text, str) else "",
             )
             return
-        if bool(getattr(getattr(message, "author", None), "bot", False)):
-            return
-        author = getattr(message, "author", None)
         if channel_id is None or author is None:
             return
-        if self._console_config.enabled and str(channel_id) in self._console_config.servers.values():
+        if (
+            self._console_config.enabled and self._console_config.execute_from_channel
+            and str(channel_id) in self._console_config.servers.values()
+            and not self._relay.is_chat_channel(str(channel_id))
+        ):
             await self._handle_console_channel(message, str(channel_id), author)
             return
         poll = getattr(message, "poll", None)
@@ -502,11 +494,14 @@ class DmccUserCog(commands.Cog):
         for server_id, configured_id in self._console_config.servers.items():
             if configured_id != channel_id:
                 continue
-            level = self._op_level(SimpleNamespace(user=author), server_id)
-            if level < 4 or self._catalog.validate("console", level, (command,)) is not None:
+            context = SimpleNamespace(user=author, guild=getattr(message, "guild", None))
+            if (
+                not await self._can_manage(context, server_id)
+                or self._catalog.validate("console", _CONSOLE_PERMISSION, (command,)) is not None
+            ):
                 continue
             try:
-                output = await self._bridge.execute(server_id, command.strip(), 4)
+                output = await self._bridge.execute(server_id, command.strip(), _CONSOLE_PERMISSION)
             except _REQUEST_ERRORS as exc:
                 output = "Console request failed: " + type(exc).__name__
             if isinstance(output, str):
@@ -554,7 +549,7 @@ class DmccUserCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message_edit(self, before: Any, after: Any) -> None:
-        if bool(getattr(getattr(after, "author", None), "bot", False)):
+        if getattr(after, "webhook_id", None) is not None or getattr(getattr(after, "author", None), "bot", False):
             return
         before_text = getattr(before, "content", None)
         after_text = getattr(after, "content", None)
@@ -563,7 +558,7 @@ class DmccUserCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message_delete(self, message: Any) -> None:
-        if not bool(getattr(getattr(message, "author", None), "bot", False)):
+        if getattr(message, "webhook_id", None) is None and not getattr(getattr(message, "author", None), "bot", False):
             await self._relay.forward_delete(str(getattr(message, "id", "")))
 
     @commands.Cog.listener()
@@ -590,17 +585,51 @@ class DmccUserCog(commands.Cog):
         interaction: Any,
         server_id: str,
         command: str,
-        level: int,
         operation: str,
     ) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            output = await self._bridge.execute(server_id, command, level)
-        except _REQUEST_ERRORS as exc:
-            await interaction.followup.send(f"DMCC {operation} failed: {exc}", ephemeral=True)
+        command = command.strip().removeprefix("/").lstrip()
+        if not command:
+            await interaction.response.send_message("請輸入 Minecraft 指令，例如 `list`。")
             return
-        fallback = "Minecraft whitelist updated." if operation == "whitelist" else "DMCC command completed."
-        await interaction.followup.send(output or fallback, ephemeral=True)
+        await interaction.response.defer(thinking=True)
+        try:
+            response = await self._bridge.execute_result(server_id, command, _CONSOLE_PERMISSION)
+        except _REQUEST_ERRORS:
+            await interaction.followup.send("指令執行失敗。請確認伺服器已連線後再試。")
+            return
+        result = response.get("result")
+        output = str(response.get("output") or "")
+        if operation == "whitelist":
+            player = command.rsplit(" ", 1)[-1]
+            label = discord.utils.escape_markdown(self._server_labels.get(server_id, server_id))
+            if type(result) is int and result > 0 and response.get("ok") is not False:
+                message = f"已將 `{player}` 加入「{label}」的 Minecraft 白名單。"
+            elif "already whitelisted" in output.casefold():
+                message = f"`{player}` 已在「{label}」的 Minecraft 白名單。"
+            else:
+                message = f"未確認 `{player}` 已加入「{label}」的白名單。請確認玩家名稱。"
+        elif output.startswith("No entity was found"):
+            message = "指令未完成，Minecraft 找不到指定的實體。"
+        elif response.get("ok") is False or output.startswith("Unknown or incomplete command"):
+            message = "指令未完成，請檢查指令和參數。"
+        elif type(result) is not int:
+            message = "Minecraft 已回覆，但無法確認指令結果。"
+        else:
+            prefix = "issued server command: "
+            safe = redact_console_line(prefix + "/" + command).removeprefix(prefix).removeprefix("/")
+            safe = discord.utils.escape_markdown(safe[:512])
+            message = f"已執行「{safe}」指令。"
+        await interaction.followup.send(message, allowed_mentions=AllowedMentions.none())
+
+    async def _can_manage(self, interaction: Any, server_id: str | None = None) -> bool:
+        user = interaction.user
+        if await self.bot.is_owner(user):
+            return True
+        guild_id = getattr(getattr(interaction, "guild", None), "id", None)
+        return self._op_levels.can_manage(
+            str(user.id), (str(role.id) for role in getattr(user, "roles", ()) if role.id != guild_id),
+            server_id,
+        )
 
     def _op_level(self, interaction: Any, server_id: str | None = None) -> int:
         user = interaction.user
@@ -652,7 +681,10 @@ class DmccUserCog(commands.Cog):
             return None
         author = getattr(resolved, "author", None)
         content = str(getattr(resolved, "content", "")).strip()
-        if author is None or not content:
+        if (
+            author is None or not content or getattr(author, "bot", False)
+            or getattr(resolved, "webhook_id", None) is not None
+        ):
             return None
         return f"{getattr(author, 'display_name', author)}: {content}"
 

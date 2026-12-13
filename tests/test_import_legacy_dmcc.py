@@ -10,6 +10,14 @@ from bot.mod.dmcc.config import DEFAULT_SETTINGS, DmccSettings
 from bot.mod.dmcc.repositories.state import JsonStateRepository
 
 
+def test_topic_only_legacy_settings_enable_monitoring():
+    migrated = migrate([("survival", "生存服", {"generic": {
+        "channelId": "123456789012345678", "updateChannelTopic": True,
+    }})])["dmcc"]["monitoring"]
+    assert migrated["enabled"] is True
+    assert migrated["servers"]["survival"]["topic_channel_id"] == "123456789012345678"
+
+
 def test_migrate_combines_matching_legacy_channels_without_copying_tokens():
     legacy = [
         ("survival", "生存服", {"generic": {"channelId": "123456789012345678", "consoleLogChannelId": "223456789012345678", "announceHighMspt": True, "msptLimit": 150}, "customMessage": {"serverStarted": "生存服已啟動"}}),
@@ -66,7 +74,7 @@ def test_migration_drops_invalid_optional_ids_and_normalizes_mspt():
     monitor = result["dmcc"]["monitoring"]["servers"]["survival"]
     assert monitor["alert_channel_id"] is None
     assert monitor["topic_channel_id"] is None
-    assert monitor["mspt_threshold"] == 65.0
+    assert monitor["mspt_threshold"] == 50.0
     assert result["dmcc"]["console_stream"]["servers"] == {}
 
 
@@ -76,3 +84,13 @@ def test_migration_drops_templates_that_the_new_parser_cannot_render():
     }})])
     templates = result["dmcc"]["presentation"]["servers"]["survival"]["templates"]
     assert templates == {"player_quit": "{player}"}
+
+
+def test_migration_renders_legacy_player_name_and_portable_symbols():
+    legacy = {"customMessage": {
+        "joinServer": "<:greenarrow:123> **%playerName% 加入生存服** <:aqua_yatta:456>",
+        "leftServer": "<:redarrow:123> **%playerName% 離開生存服**",
+    }}
+    templates = migrate([("survival", "生存服", legacy)])["dmcc"]["presentation"]["servers"]["survival"]["templates"]
+    assert templates["player_join"].format(player="Steve") == "➡️ **Steve 加入生存服**"
+    assert templates["player_quit"].format(player="Steve") == "⬅️ **Steve 離開生存服**"

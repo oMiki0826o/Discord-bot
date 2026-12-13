@@ -22,19 +22,24 @@ class RequestPort(Protocol):
 
 
 class BridgeRequestService:
-    def __init__(self, requests: RequestPort) -> None:
+    def __init__(self, requests: RequestPort, *, final_log_frame_bytes: int = 0) -> None:
         self._requests = requests
+        # A raw byte can become a six-byte JSON escape. Reserve room for envelope fields.
+        self._final_log_bytes = min(16_384, max(0, (final_log_frame_bytes - 512) // 6))
 
     async def server_info(self, server_id: str) -> dict[str, object]:
         return await self._requests.request(server_id, "server_info_request", {})
 
     async def execute(self, server_id: str, command: str, op_level: int) -> str:
-        response = await self._requests.request(
+        response = await self.execute_result(server_id, command, op_level)
+        return str(response.get("output", ""))
+
+    async def execute_result(self, server_id: str, command: str, op_level: int) -> dict[str, object]:
+        return await self._requests.request(
             server_id,
             "command_request",
             {"command": command, "op_level": max(0, op_level)},
         )
-        return str(response.get("output", ""))
 
     async def log(self, server_id: str) -> Mapping[str, object]:
         return await self._requests.request(server_id, "log_request", {"name": "latest.log"})
@@ -47,6 +52,7 @@ class BridgeRequestService:
             raise ValueError("invalid log file id")
         return await self._requests.request(server_id, "log_request", {
             "name": "latest.log", "offset": offset, "file_id": file_id,
+            "final_max_bytes": self._final_log_bytes,
         })
 
     async def stats(

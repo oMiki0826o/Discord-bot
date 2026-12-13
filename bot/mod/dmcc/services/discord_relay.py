@@ -40,10 +40,11 @@ class MinecraftMessageSender(Protocol):
 class _RelayedMessage:
     """Minimal transient state needed to make edit/delete retain original routing."""
 
+    channel_id: str
     server_ids: tuple[str, ...]
     author_name: str
     content: str
-    options: dict[str, object] | None = None
+    options: dict[str, object]
 
 
 # ── Relay Service ──────────────────────
@@ -139,7 +140,10 @@ class DiscordRelayService:
             return False
         server_ids, options = route
         normalized_content = content.strip() if isinstance(content, str) else ""
-        attachments = tuple((url.rsplit("/", 1)[-1][:80], url) for url in attachment_urls if isinstance(url, str)) if options.get("attachments", True) else ()
+        attachments = tuple(
+            (url.split("?", 1)[0].split("#", 1)[0].rsplit("/", 1)[-1], url)
+            for url in attachment_urls if isinstance(url, str)
+        ) if options.get("attachments", True) else ()
         flags = self._features.parsing["discord_to_minecraft"]
         rendered = format_discord_content(
             normalized_content,
@@ -157,27 +161,30 @@ class DiscordRelayService:
         if not rendered and not extras:
             return False
         lines: list[str] = []
-        if isinstance(reply_preview, str) and reply_preview.strip() and options.get("replies", True):
-            lines.append("↪ " + format_discord_content(reply_preview, mentions=mention_names, limit=300))
+        is_reply = bool(isinstance(reply_preview, str) and reply_preview.strip() and options.get("replies", True))
+        if is_reply:
+            lines.append("↪ " + format_discord_content(
+                reply_preview, mentions=mention_names if not self._features.enabled or flags["mentions"] else {},
+                limit=300,
+            ))
+        template_lines = list(lines)
         if rendered:
             lines.append(f"<{author_name.strip()[:64]}> {rendered}")
+            template_lines.append(rendered)
         if extras:
             lines.append(extras)
-        is_reply = bool(isinstance(reply_preview, str) and reply_preview.strip() and options.get("replies", True))
-        template_body = (
-            ("↪ " + format_discord_content(reply_preview, limit=300) + "\n" if is_reply else "")
-            + rendered
-        )
+            template_lines.append(extras)
         delivered = await self._send_many(
             server_ids, "\n".join(lines),
             author_prefix=f"<{author_name.strip()[:64]}> " if rendered else None,
             author_color=author_color,
             template_kind="response" if is_reply and self._features.template("response") else "user_message",
-            template_body=template_body,
+            template_body="\n".join(template_lines),
             template_values={"effective_name": author_name.strip()[:64], "role_color": author_color or "white"},
         )
         if delivered:
             self._remember(message_id, _RelayedMessage(
+                channel_id,
                 delivered,
                 author_name.strip(),
                 normalized_content,
@@ -196,10 +203,8 @@ class DiscordRelayService:
         rendered = format_discord_content(emoji, limit=60)
         if not rendered:
             return False
-        if previous.options is not None and not previous.options.get("reactions", False):
-            return False
-        return bool(await self._send_many(
-            previous.server_ids,
+        return bool(await self._send_followup(
+            previous, "reactions",
             f"* {reactor_name.strip()[:64]} {'removed' if removed else 'reacted'} {rendered} {'from' if removed else 'to'} {previous.author_name[:64]}'s message",
             template_kind="reaction", template_body=rendered,
             template_values={"effective_name": reactor_name.strip()[:64]},
@@ -212,18 +217,18 @@ class DiscordRelayService:
         normalized = updated_content.strip() if isinstance(updated_content, str) else ""
         if previous is None or not normalized or normalized == previous.content:
             return False
-        if previous.options is not None and not previous.options.get("edits", False):
-            return False
-        delivered = await self._send_many(
-            previous.server_ids,
+        delivered = await self._send_followup(
+            previous, "edits",
             f"* {previous.author_name} edited: {previous.content[:500]} → {normalized[:500]}",
             template_kind=(
                 "edited_message" if self._features.template("edited_message") else "edit"
             ), template_body=normalized,
             template_values={"effective_name": previous.author_name[:64]},
         )
-        if delivered:
-            self._remember(message_id, _RelayedMessage(delivered, previous.author_name, normalized, previous.options))
+        if delivered and self._messages.get(message_id) is previous:
+            self._remember(message_id, _RelayedMessage(
+                previous.channel_id, delivered, previous.author_name, normalized, previous.options,
+            ))
         return bool(delivered)
 
     async def forward_delete(self, message_id: str) -> bool:
@@ -232,13 +237,26 @@ class DiscordRelayService:
         previous = self._messages.pop(message_id, None)
         if previous is None:
             return False
-        if previous.options is not None and not previous.options.get("deletes", False):
-            return False
-        return bool(await self._send_many(
-            previous.server_ids, f"* {previous.author_name} deleted a Discord message",
+        return bool(await self._send_followup(
+            previous, "deletes", f"* {previous.author_name} deleted a Discord message",
             template_kind="delete", template_body="",
             template_values={"effective_name": previous.author_name[:64]},
         ))
+
+    async def _send_followup(
+        self, previous: _RelayedMessage, option: str, message: str, **kwargs,
+    ) -> tuple[str, ...]:
+        if not previous.options.get(option, False):
+            return ()
+        sent = []
+        for server_id in previous.server_ids:
+            # Routing may change while an earlier peer send is awaiting I/O.
+            route = self._route(previous.channel_id)
+            if route is None or not route[1].get(option, False):
+                break
+            if server_id in route[0] and await self._send_to_server(server_id, message, **kwargs):
+                sent.append(server_id)
+        return tuple(sent)
 
     async def _forward(
         self, channel_id: str, message: str, *,
@@ -257,6 +275,9 @@ class DiscordRelayService:
             template_kind=template_kind, template_body=template_body,
             template_values=template_values,
         ))
+
+    def is_chat_channel(self, channel_id: str) -> bool:
+        return self._route(channel_id) is not None
 
     def _route(self, channel_id: str) -> tuple[tuple[str, ...], dict[str, object]] | None:
         group = self._repository.channel_group_for_channel(channel_id)
@@ -293,24 +314,18 @@ class DiscordRelayService:
                                 match.group(1).casefold(), match.group(0)
                             ), text,
                         )
-                    if self._features.enabled and not flags["markdown"]:
-                        clean = re.sub(r"[\x00-\x1f\x7f]", " ", text)
-                        return [{"text": clean[:1800], "color": "white"}]
-                    if self._features.enabled and not flags["ansi_code_blocks"]:
-                        text = re.sub(r"```ansi[^\n]*\n", "```text\n", text, flags=re.I)
                     if self._features.enabled and not flags["unicode_emojis"]:
                         text = "".join(
                             "[emoji]" if unicodedata.category(ch) == "So" and ord(ch) >= 0x2600
                             else ch for ch in text
                         )
+                    if self._features.enabled and not flags["markdown"]:
+                        clean = re.sub(r"[\x00-\x1f\x7f]", " ", text)
+                        return [{"text": clean[:1800], "color": "white"}]
+                    if self._features.enabled and not flags["ansi_code_blocks"]:
+                        text = re.sub(r"```ansi[^\n]*\n", "```text\n", text, flags=re.I)
                     return parse_discord_markdown(text)
                 segments = parse(message)
-                if self._features.enabled and not flags["hyperlinks"]:
-                    segments = [
-                        {key: val for key, val in item.items()
-                         if key not in {"click_url", "hover_text"}}
-                        for item in segments
-                    ]
                 if self._features.enabled and template_kind:
                     template = self._features.template(template_kind)
                     if template:
@@ -319,6 +334,13 @@ class DiscordRelayService:
                             **(template_values or {}),
                         }
                         segments = render_segments(template, values, parse(template_body or ""))
+                if self._features.enabled and not flags["hyperlinks"]:
+                    segments = [
+                        {key: val for key, val in item.items()
+                         if key not in {"click_url", "hover_text"}}
+                        if "click_url" in item else item
+                        for item in segments
+                    ]
                 if author_prefix and author_color and not (template_kind and self._features.template(template_kind)):
                     segments = colorize_author_prefix(segments, author_prefix, author_color)
                 await self._gateway.send_minecraft_segments(server_id, segments)

@@ -61,6 +61,22 @@ def test_late_response_after_timeout_is_ignored_without_protocol_failure() -> No
     asyncio.run(run())
 
 
+def test_gateway_matches_response_type_to_pending_operation() -> None:
+    async def run() -> None:
+        async def sender(request: Envelope) -> None:
+            assert not service.resolve(Envelope(
+                1, "stats_response", request.server_id, request.request_id, {"ok": False},
+            ))
+            assert service.resolve(Envelope(
+                1, "op_sync_response", request.server_id, request.request_id, {"ok": True},
+            ))
+
+        service = RequestService(sender, timeout_seconds=1)
+        assert await service.request("survival", "op_sync_apply", {}) == {"ok": True}
+
+    asyncio.run(run())
+
+
 def test_dmcc_configuration_rejects_unsafe_gateway_and_boolean_values() -> None:
     with pytest.raises(SettingsError, match="127.0.0.1"):
         DmccSettings.from_mapping(_settings(gateway={"host": "0.0.0.0", "port": 8765}), environ={})

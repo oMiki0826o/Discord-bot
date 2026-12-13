@@ -12,6 +12,7 @@ from pathlib import Path
 from bot.mod.dmcc.services.message_format import format_discord_content, render_extras
 from bot.mod.dmcc.services.discord_relay import DiscordRelayService
 from bot.mod.dmcc.repositories.state import JsonStateRepository
+from bot.mod.dmcc.services.v3_features import V3FeatureConfig
 
 
 def test_custom_emoji_mentions_and_timestamps_resolve_without_discord_markup() -> None:
@@ -91,5 +92,62 @@ def test_relay_rich_payload_handles_only_mapped_channel(tmp_path: Path) -> None:
         relay = DiscordRelayService(state, Sender())
         assert not await relay.forward_message("113", "111111111111111111", "Steve", "Test")
         assert not await relay.forward_reaction("113", "Alex", "thumbs")
+
+    asyncio.run(scenario())
+
+
+def test_followups_respect_current_route_and_options(tmp_path: Path) -> None:
+    class Sender:
+        def __init__(self) -> None:
+            self.targets: list[str] = []
+
+        async def send_minecraft_message(self, server_id, message):
+            self.targets.append(server_id)
+
+    async def scenario() -> None:
+        channel = "123456789012345678"
+        state = JsonStateRepository(tmp_path / "state.json")
+        state.set_channel_group(channel, ("survival", "creative"), edits=True, deletes=True, reactions=True)
+        sender = Sender()
+        relay = DiscordRelayService(state, sender)
+        assert await relay.forward_message("123", channel, "Alex", "original")
+        state.remove_channel_group(channel)
+        state.set_channel_mapping("creative", "222222222222222222")
+        state.set_channel_group(channel, ("survival", "mirror"), edits=True, deletes=False, reactions=False)
+        sender.targets.clear()
+        assert not await relay.forward_reaction("123", "Steve", "👍")
+        assert await relay.forward_edit("123", "updated")
+        assert not await relay.forward_delete("123")
+        assert sender.targets == ["survival"]
+
+    asyncio.run(scenario())
+
+
+def test_rich_template_preserves_attachment_summary_and_link_opt_out(tmp_path: Path) -> None:
+    class Sender:
+        def __init__(self) -> None:
+            self.segments: list[dict[str, object]] = []
+
+        async def send_minecraft_segments(self, server_id, segments):
+            self.segments = segments
+
+    async def scenario() -> None:
+        channel = "123456789012345678"
+        state = JsonStateRepository(tmp_path / "state.json")
+        state.set_channel_mapping("survival", channel)
+        sender = Sender()
+        features = V3FeatureConfig.from_mapping({
+            "enabled": True,
+            "message_parsing": {"discord_to_minecraft": {"hyperlinks": False}},
+            "templates": {"user_message": [{"text": "[{server}] {message}"}]},
+        })
+        relay = DiscordRelayService(state, sender, features=features)
+        assert await relay.forward_message(
+            "123", channel, "Alex", "[guide](https://example.org/guide)",
+            attachment_urls=("https://cdn.discordapp.com/attachments/1/2/screen.png",),
+        )
+        combined = "".join(str(segment["text"]) for segment in sender.segments)
+        assert "guide" in combined and "<image> screen.png" in combined
+        assert not any("click_url" in segment or "hover_text" in segment for segment in sender.segments)
 
     asyncio.run(scenario())

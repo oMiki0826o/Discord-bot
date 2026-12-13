@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 from string import Formatter
 from typing import Any
@@ -22,8 +23,8 @@ def _discord_id(value: object) -> str | None:
 
 def _mspt_limit(value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return 65.0
-    return float(value) if 1 <= float(value) <= 2000 else 65.0
+        return 50.0
+    return float(value) if 1 <= float(value) <= 2000 else 50.0
 
 
 _TEMPLATE_FIELDS = {
@@ -36,6 +37,18 @@ _TEMPLATE_FIELDS = {
 def _template(value: object) -> str | None:
     if not isinstance(value, str) or not value.strip() or len(value) > 2_000:
         return None
+    for legacy, field in {
+        "playerName": "player", "serverName": "server",
+        "deathMessage": "death_message", "advancementTitle": "title",
+        "advancementDescription": "description",
+    }.items():
+        value = value.replace(f"%{legacy}%", "{" + field + "}")
+    emoji_fallbacks = {"greenarrow": "➡️", "redarrow": "⬅️", "online": "🟢", "offline": "⚪"}
+    value = re.sub(
+        r"<a?:(greenarrow|redarrow|online|offline|aqua_yatta|aqua_sleep):[0-9]+>",
+        lambda match: emoji_fallbacks.get(match[1], ""),
+        value,
+    ).strip()
     try:
         for _, field, spec, conversion in Formatter().parse(value):
             if field is not None and (field not in _TEMPLATE_FIELDS or spec or conversion):
@@ -83,7 +96,7 @@ def migrate(records: list[tuple[str, str, dict[str, Any]]]) -> dict[str, Any]:
         }
         monitoring[server_id] = {
             "label": label,
-            "mspt_threshold": _mspt_limit(generic.get("msptLimit", 65)),
+            "mspt_threshold": _mspt_limit(generic.get("msptLimit")),
             "alert_channel_id": channel_id if generic.get("announceHighMspt") else None,
             "topic_channel_id": channel_id if generic.get("updateChannelTopic") else None,
             "status_voice_channel_id": None,
@@ -91,7 +104,10 @@ def migrate(records: list[tuple[str, str, dict[str, Any]]]) -> dict[str, Any]:
     state_groups = {channel_id: {"server_ids": server_ids, "replies": True, "attachments": True, "stickers": True, "custom_emojis": True, "embeds": False, "polls": False, "components": False, "edits": False, "deletes": False, "reactions": False} for channel_id, server_ids in groups.items() if len(server_ids) > 1}
     singles = {server_ids[0]: channel_id for channel_id, server_ids in groups.items() if len(server_ids) == 1}
     return {"dmcc": {
-        "monitoring": {"enabled": any(item["alert_channel_id"] is not None for item in monitoring.values()), "presence": True, "servers": monitoring},
+        "monitoring": {"enabled": any(
+            item["alert_channel_id"] is not None or item["topic_channel_id"] is not None
+            for item in monitoring.values()
+        ), "presence": True, "servers": monitoring},
         "presentation": {"servers": presentation},
         "console_stream": {"enabled": bool(console), "servers": console},
         # Legacy DMCC requested mc-heads by default, so preserve that intent

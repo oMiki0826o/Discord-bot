@@ -43,7 +43,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "monitoring": {"enabled": False, "servers": {}},
     "mod_updates": {"enabled": False, "servers": {}},
     "console_stream": {"enabled": False, "servers": {}},
-    "account_linking": {"max_accounts": 0},
+    "account_linking": {"max_accounts": 0, "discord_commands": False},
     "nickname_sync": {"enabled": False},
     "release_check": {"enabled": False},
     "mentions": {"enabled": False},
@@ -143,16 +143,20 @@ class AvatarRefreshConfig:
     source: str = "fabric"
     source_server_id: str | None = None
     cache_ttl_seconds: int = 21_600
+    provider: str = "mc_heads"
 
     @classmethod
     def from_mapping(cls, raw: object) -> "AvatarRefreshConfig":
-        allowed = {"enabled", "source", "source_server_id", "cache_ttl_seconds"}
+        allowed = {"enabled", "source", "source_server_id", "cache_ttl_seconds", "provider"}
         if not isinstance(raw, Mapping) or set(raw) - allowed:
             raise SettingsError("avatar_refresh settings invalid")
         enabled = raw.get("enabled", False)
         source = raw.get("source", "fabric")
         source_server_id = raw.get("source_server_id")
         ttl = raw.get("cache_ttl_seconds", 21_600)
+        provider = raw.get("provider", "mc_heads")
+        if provider not in ("mc_heads", "namemc"):
+            raise SettingsError("avatar_refresh.provider must be mc_heads or namemc")
         if type(enabled) is not bool or source not in {"fabric", "velocity"}:
             raise SettingsError("avatar_refresh.enabled must be boolean and source must be fabric or velocity")
         if type(ttl) is not int or not 60 <= ttl <= 604_800:
@@ -161,7 +165,7 @@ class AvatarRefreshConfig:
             source_server_id = _require_text(source_server_id, "avatar_refresh.source_server_id")
         elif source_server_id is not None:
             raise SettingsError("avatar_refresh.source_server_id requires source velocity")
-        return cls(enabled, str(source), str(source_server_id) if source_server_id else None, ttl)
+        return cls(enabled, str(source), str(source_server_id) if source_server_id else None, ttl, str(provider))
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +198,7 @@ class DmccSettings:
     mod_updates: ModUpdateConfig = field(default_factory=ModUpdateConfig)
     console_stream: ConsoleStreamConfig = field(default_factory=ConsoleStreamConfig)
     max_linked_accounts: int = 0
+    account_discord_commands: bool = False
     nickname_sync: NicknameSyncConfig = field(default_factory=NicknameSyncConfig)
     release_check: ReleaseCheckConfig = field(default_factory=ReleaseCheckConfig)
     mentions: MentionConfig = field(default_factory=MentionConfig)
@@ -270,7 +275,7 @@ class DmccSettings:
         except ValueError as exc:
             raise SettingsError(str(exc)) from exc
         link_options = raw.get("account_linking", {"max_accounts": 0})
-        if not isinstance(link_options, Mapping) or set(link_options) - {"max_accounts"}:
+        if not isinstance(link_options, Mapping) or set(link_options) - {"max_accounts", "discord_commands"}:
             raise SettingsError("account_linking settings invalid")
         max_links = link_options.get("max_accounts", 0)
         if type(max_links) is not int or not 0 <= max_links <= 100:
@@ -327,6 +332,9 @@ class DmccSettings:
             mod_updates=mod_updates,
             console_stream=console_stream,
             max_linked_accounts=max_links,
+            account_discord_commands=_strict_bool(
+                link_options.get("discord_commands", False), "account_linking.discord_commands"
+            ),
             nickname_sync=nickname_sync,
             release_check=release_check,
             mentions=mentions,

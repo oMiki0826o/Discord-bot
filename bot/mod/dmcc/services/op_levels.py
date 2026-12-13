@@ -39,10 +39,12 @@ class OpLevelResolver:
         user_mappings: Iterable[_Mapping],
         role_mappings: Iterable[_Mapping],
         links: JsonLinkRepository,
+        management: Mapping[str | None, tuple[frozenset[str], frozenset[str]]] | None = None,
     ) -> None:
         self._user_mappings = tuple(user_mappings)
         self._role_mappings = tuple(role_mappings)
         self._links = links
+        self._management = management
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object], links: JsonLinkRepository) -> "OpLevelResolver":
@@ -54,6 +56,7 @@ class OpLevelResolver:
             cls._parse_mappings(raw.get("user_mappings", []), "user"),
             cls._parse_mappings(raw.get("role_mappings", []), "role"),
             links,
+            cls._parse_management(raw["management"]) if "management" in raw else None,
         )
 
     def resolve(
@@ -73,6 +76,53 @@ class OpLevelResolver:
         roles = set(role_ids)
         roles.update(role_names)
 
+        highest = self._mapped_level(identities, roles, server_id)
+        if highest < 0 and self._links.links_for_discord(discord_user_id):
+            return 0
+        return highest
+
+    def can_manage(
+        self, user_id: str, role_ids: Iterable[str], server_id: str | None,
+    ) -> bool:
+        """Match an explicit Discord ID against the global or target allowlist."""
+        roles = set(role_ids)
+        if self._management is None:
+            return self._mapped_level({user_id}, roles, server_id) == 4
+        return any(
+            user_id in users or not roles.isdisjoint(allowed_roles)
+            for scope, (users, allowed_roles) in self._management.items()
+            if scope is None or scope == server_id
+        )
+
+    @staticmethod
+    def _parse_management(raw: object) -> dict[str | None, tuple[frozenset[str], frozenset[str]]]:
+        if not isinstance(raw, Mapping) or set(raw) - {"users", "roles", "servers"}:
+            raise ValueError("permissions.management must contain only users, roles, and servers")
+        servers = raw.get("servers", {})
+        if not isinstance(servers, Mapping):
+            raise ValueError("permissions.management.servers must be an object")
+
+        def ids(value: object) -> frozenset[str]:
+            if not isinstance(value, list) or not all(
+                isinstance(entry, str) and entry.isascii() and entry.isdecimal()
+                for entry in value
+            ):
+                raise ValueError("management users and roles must be lists of Discord ID strings")
+            return frozenset(value)
+
+        scopes = {None: {key: raw[key] for key in ("users", "roles") if key in raw}}
+        for server, value in servers.items():
+            if not isinstance(server, str) or not server.strip():
+                raise ValueError("management server must have a server ID")
+            if not isinstance(value, Mapping) or set(value) - {"users", "roles"}:
+                raise ValueError("management server must contain only users and roles")
+            scopes[server] = value
+        return {
+            server: (ids(scope.get("users", [])), ids(scope.get("roles", [])))
+            for server, scope in scopes.items()
+        }
+
+    def _mapped_level(self, identities: set[str], roles: set[str], server_id: str | None) -> int:
         levels = [
             mapping.level_for(server_id)
             for mapping in self._user_mappings
@@ -83,10 +133,7 @@ class OpLevelResolver:
             for mapping in self._role_mappings
             if mapping.subject in roles
         )
-        highest = max(levels, default=-1)
-        if highest < 0 and self._links.links_for_discord(discord_user_id):
-            return 0
-        return highest
+        return max(levels, default=-1)
 
     @staticmethod
     def _parse_mappings(raw: object, subject_key: str) -> tuple[_Mapping, ...]:

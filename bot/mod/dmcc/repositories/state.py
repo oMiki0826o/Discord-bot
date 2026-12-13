@@ -108,6 +108,14 @@ class JsonStateRepository:
         value = self._groups(self._read()).get(channel_id)
         return dict(value) if isinstance(value, dict) else None
 
+    def shared_group_members(self, server_id: str) -> tuple[str, ...]:
+        """Find the server's explicitly configured group in one state snapshot."""
+        for group in self._groups(self._read()).values():
+            members = group["server_ids"]
+            if server_id in members:
+                return tuple(members)
+        return ()
+
     def remove_channel_group(self, channel_id: str) -> bool:
         self._require(channel_id, "channel_id")
         document = self._read()

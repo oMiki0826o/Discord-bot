@@ -33,10 +33,22 @@ public final class LogTailReader {
         }
     }
     /** Portable log cursor. Byte offsets only advance after successful delivery. */
-    public record TailChunk(String content, String fileId, long nextOffset) { }
+    public record TailChunk(String content, String fileId, long startOffset, long nextOffset) { }
 
     public static TailChunk readChunk(
         Path path, long offset, String knownFileId, int maximumBytes
+    ) throws IOException {
+        return readChunk(path, offset, knownFileId, maximumBytes, false);
+    }
+
+    public static TailChunk readFinalChunk(
+        Path path, long offset, String knownFileId, int maximumBytes
+    ) throws IOException {
+        return readChunk(path, offset, knownFileId, maximumBytes, true);
+    }
+
+    private static TailChunk readChunk(
+        Path path, long offset, String knownFileId, int maximumBytes, boolean newestFirst
     ) throws IOException {
         if (maximumBytes < 1 || maximumBytes > 32_768)
             throw new IllegalArgumentException("maximumBytes out of range");
@@ -53,8 +65,14 @@ public final class LogTailReader {
         String fileId = UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8)).toString();
         try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
             long size = channel.size();
-            if (offset == -1L) return new TailChunk("", fileId, size);
+            if (offset == -1L) return new TailChunk("", fileId, size, size);
             long start = knownFileId.equals(fileId) && offset <= size ? offset : 0L;
+            if (newestFirst) start = Math.max(start, size - maximumBytes);
+            boolean startsInsideLine = false;
+            if (start > 0 && start < size) {
+                ByteBuffer preceding = ByteBuffer.allocate(1);
+                startsInsideLine = channel.read(preceding, start - 1) != 1 || preceding.get(0) != (byte) 10;
+            }
             int count = (int) Math.min((long) maximumBytes, size - start);
             ByteBuffer buffer = ByteBuffer.allocate(count);
             channel.position(start);
@@ -65,7 +83,14 @@ public final class LogTailReader {
             }
             buffer.flip();
             int bytesRead = buffer.remaining();
-            if (bytesRead == 0) return new TailChunk("", fileId, start);
+            if (bytesRead == 0) return new TailChunk("", fileId, start, start);
+            if (startsInsideLine) {
+                while (buffer.hasRemaining() && buffer.get() != (byte) 10) { }
+                start += buffer.position();
+                buffer = buffer.slice();
+                bytesRead = buffer.remaining();
+                if (bytesRead == 0) return new TailChunk("", fileId, start, start);
+            }
             int lastNewline = -1;
             for (int index = 0; index < bytesRead; index++) {
                 if (buffer.get(index) == (byte) 10) lastNewline = index;
@@ -73,11 +98,11 @@ public final class LogTailReader {
             if (lastNewline < 0) {
                 // Never stream fragments of long credential-bearing lines.
                 // If a line exceeds the bound, discard the unread backlog.
-                return new TailChunk("", fileId, bytesRead >= maximumBytes ? size : start);
+                return new TailChunk("", fileId, start, bytesRead >= maximumBytes ? size : start);
             }
             byte[] wholeLines = new byte[lastNewline + 1];
             buffer.get(wholeLines);
-            return new TailChunk(new String(wholeLines, StandardCharsets.UTF_8), fileId, start + wholeLines.length);
+            return new TailChunk(new String(wholeLines, StandardCharsets.UTF_8), fileId, start, start + wholeLines.length);
         }
     }
 

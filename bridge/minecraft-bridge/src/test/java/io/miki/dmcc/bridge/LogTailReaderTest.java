@@ -78,6 +78,28 @@ final class LogTailReaderTest {
     }
 
     @Test
+    void finalTailKeepsNewestCompleteLinesAndDiscardsPartialPrefix() throws Exception {
+        Path log = directory.resolve("latest.log");
+        Files.writeString(log, "token=" + "s".repeat(200) + "\n世界已存檔\n", StandardCharsets.UTF_8);
+        var tail = LogTailReader.readFinalChunk(log, 0, "", 32);
+        assertEquals("世界已存檔\n", tail.content());
+        assertEquals(Files.size(log), tail.nextOffset());
+        assertEquals(tail.content().getBytes(StandardCharsets.UTF_8).length,
+            tail.nextOffset() - tail.startOffset());
+    }
+
+    @Test
+    void cursorAtPartialEndDiscardsTheRemainderOfTheSameLine() throws Exception {
+        Path log = directory.resolve("latest.log");
+        Files.writeString(log, "token=", StandardCharsets.UTF_8);
+        var initial = LogTailReader.readChunk(log, -1L, "", 32);
+        Files.writeString(log, "sensitive\npublic log\n", StandardCharsets.UTF_8,
+            java.nio.file.StandardOpenOption.APPEND);
+        assertEquals("public log\n",
+            LogTailReader.readChunk(log, initial.nextOffset(), initial.fileId(), 32).content());
+    }
+
+    @Test
     void missingFileReturnsEmptyTail() throws Exception {
         assertEquals("", LogTailReader.read(directory.resolve("missing.log"), 64));
     }

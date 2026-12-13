@@ -19,6 +19,7 @@ from typing import Mapping
 from urllib.parse import urlsplit
 
 from ..events import MinecraftEvent
+from .avatar_refresh import mc_heads_player_url
 from .public_commands import sanitize_public_player_command
 
 EVENT_TYPES = frozenset({
@@ -33,13 +34,13 @@ _FIELDS = frozenset({
     "motd", "online_players", "max_players",
 })
 _EVENT_TEMPLATES = {
-    "player_join": "**{player} 加入了 {server}**",
-    "player_quit": "**{player} 離開了 {server}**",
-    "player_death": "**{death_message}**",
-    "player_advancement": "**{player} 完成了進度 [{title}]**",
+    "player_join": "➡️ **{player} 加入了 {server}**",
+    "player_quit": "⬅️ **{player} 離開了 {server}**",
+    "player_death": "💀 **{death_message}**",
+    "player_advancement": "🏆 **{player} 完成了進度 [{title}]**",
     "player_gamemode": "**{player} 切換遊戲模式為 {game_mode}**",
-    "server_started": "**{server} 已啟動**",
-    "server_stopping": "**{server} 即將關閉**",
+    "server_started": "🟢 **{server} 已啟動**",
+    "server_stopping": "⚪ **{server} 已關閉**",
     "server_broadcast": "**[{server}] {player}: {message}**",
     "player_command": "**[{server}] {player}：{message}**",
     "source_say": "**[{server}] {player}：{message}**",
@@ -54,7 +55,7 @@ _ENGLISH_EVENT_TEMPLATES = {
     "player_advancement": "**{player} made the advancement [{title}]**",
     "player_gamemode": "**{player} changed game mode to {game_mode}**",
     "server_started": "**{server} started**",
-    "server_stopping": "**{server} is stopping**",
+    "server_stopping": "**{server} has stopped**",
     "server_broadcast": "**[{server}] {player}: {message}**",
     "player_command": "**[{server}] {player} executed {message}**",
     "source_say": "**[{server}] {player} said {message}**",
@@ -342,8 +343,11 @@ def render_message(
         if sanitized_command is None:
             return None
 
+    display_player = player.strip() if isinstance(player, str) else "Server"
+    if event.type in {"player_join", "player_quit"} and data.get("fake") is True:
+        display_player = f"[假人] {display_player}"
     values = {
-        "server": profile.label, "player": player.strip() if isinstance(player, str) else "Server",
+        "server": profile.label, "player": display_player,
         "message": sanitized_command if sanitized_command is not None else str(data.get("message", "")).strip(),
         "death_message": str(data.get("death_message", "")).strip(),
         "title": str(data.get("title", "")).strip(),
@@ -378,7 +382,7 @@ def render_message(
         username = name_pattern.format_map(values)[:80]
         uuid = data.get("minecraft_uuid")
         valid_uuid = uuid if isinstance(uuid, str) and _UUID.fullmatch(uuid) else None
-        valid_player = values["player"] if _PLAYER_NAME.fullmatch(values["player"]) else None
+        valid_player = player.strip() if isinstance(player, str) and _PLAYER_NAME.fullmatch(player.strip()) else None
         if route.avatar_url is not None:
             if "{minecraft_uuid}" not in route.avatar_url or valid_uuid is not None:
                 if "{player}" not in route.avatar_url or valid_player is not None:
@@ -389,10 +393,10 @@ def render_message(
         elif event.type == "player_chat" and resolved_avatar_url is not None:
             avatar_url = resolved_avatar_url
         elif event.type == "player_chat":
-            if valid_uuid is not None:
+            if valid_player is not None:
+                avatar_url = mc_heads_player_url(valid_player)
+            elif valid_uuid is not None:
                 avatar_url = f"https://mc-heads.net/avatar/{valid_uuid}/64"
-            elif valid_player is not None:
-                avatar_url = f"https://mc-heads.net/avatar/{valid_player}/64"
     return OutboundDiscordMessage(
         channel_id=channel_id,
         content=content,

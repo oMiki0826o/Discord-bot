@@ -105,15 +105,21 @@ public final class BridgeRuntime implements AutoCloseable {
     /** Enqueue a best-effort Minecraft event without blocking the server thread. */
     public boolean publishEvent(ProtocolEnvelope envelope) {
         if (!running || !acceptingEvents.get()) return false;
-        boolean accepted = eventOutbound.offer(new Outbound(envelope, null, configurationGeneration.get()));
+        boolean accepted = eventOutbound.offer(new Outbound(envelope, null, configurationGeneration.get(), null));
         if (!accepted) droppedEvents.incrementAndGet();
         return accepted;
     }
 
     /** Enqueue a response whose caller needs an explicit success or failure signal. */
     public CompletableFuture<Void> sendRequired(ProtocolEnvelope envelope) {
+        return sendRequired(envelope, null);
+    }
+
+    public CompletableFuture<Void> sendRequired(ProtocolEnvelope envelope, BridgeConnection peer) {
         CompletableFuture<Void> result = new CompletableFuture<>();
-        if (!running || !requiredOutbound.offer(new Outbound(envelope, result, configurationGeneration.get()))) {
+        long generation = configurationGeneration.get();
+        if (!running || (peer != null && !isCurrentConnection(peer))
+            || !requiredOutbound.offer(new Outbound(envelope, result, generation, peer))) {
             result.completeExceptionally(new RejectedExecutionException("DMCC outbound queue is unavailable"));
         }
         return result;
@@ -145,15 +151,15 @@ public final class BridgeRuntime implements AutoCloseable {
 
     /** Sends a packet only while the current Bridge TCP client is authenticated. */
     public void send(ProtocolEnvelope envelope) throws IOException {
-        sendForGeneration(envelope, configurationGeneration.get());
+        sendForGeneration(envelope, configurationGeneration.get(), null);
     }
 
-    private void sendForGeneration(ProtocolEnvelope envelope, long generation) throws IOException {
+    private void sendForGeneration(ProtocolEnvelope envelope, long generation, BridgeConnection peer) throws IOException {
         if (!running || generation != configurationGeneration.get()) {
             throw new IOException("DMCC Bridge packet belongs to a retired connection");
         }
         BridgeConnection active = connection;
-        if (active == null || activeGeneration != configurationGeneration.get()) {
+        if (active == null || (peer != null && active != peer) || activeGeneration != configurationGeneration.get()) {
             throw new IOException("DMCC Bridge is not connected");
         }
         if (active instanceof BridgeClient client && client.state() != BridgeClient.State.AUTHENTICATED) {
@@ -250,7 +256,7 @@ public final class BridgeRuntime implements AutoCloseable {
             }
             if (item == null) continue;
             try {
-                sendForGeneration(item.envelope(), item.generation());
+                sendForGeneration(item.envelope(), item.generation(), item.peer());
                 if (item.result() != null) item.result().complete(null);
             } catch (Exception exception) {
                 lastSenderFailure = exception;
@@ -262,11 +268,15 @@ public final class BridgeRuntime implements AutoCloseable {
 
     /** Flush one required lifecycle packet within a bounded deadline, then close. */
     public boolean closeGracefully(ProtocolEnvelope finalEnvelope, Duration timeout) {
+        return closeGracefully(finalEnvelope, timeout, null);
+    }
+
+    public boolean closeGracefully(ProtocolEnvelope finalEnvelope, Duration timeout, BridgeConnection peer) {
         if (timeout.isNegative() || timeout.isZero()) {
             throw new IllegalArgumentException("graceful shutdown timeout must be positive");
         }
         acceptingEvents.set(false);
-        CompletableFuture<Void> sent = sendRequired(finalEnvelope);
+        CompletableFuture<Void> sent = sendRequired(finalEnvelope, peer);
         boolean delivered = false;
         try {
             sent.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
@@ -314,5 +324,7 @@ public final class BridgeRuntime implements AutoCloseable {
         }
     }
 
-    private record Outbound(ProtocolEnvelope envelope, CompletableFuture<Void> result, long generation) { }
+    private record Outbound(
+        ProtocolEnvelope envelope, CompletableFuture<Void> result, long generation, BridgeConnection peer
+    ) { }
 }

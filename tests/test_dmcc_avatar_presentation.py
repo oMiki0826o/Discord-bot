@@ -32,7 +32,7 @@ def test_player_head_uses_uuid_then_name_fallback():
     })
     payload = render_message(event, _profile(), "123")
     assert payload is not None
-    assert payload.avatar_url == "https://mc-heads.net/avatar/Steve/64"
+    assert payload.avatar_url == "https://mc-heads.net/avatar/Steve.png"
 
 
 def test_own_discord_event_logo_is_independent_from_player_avatar():

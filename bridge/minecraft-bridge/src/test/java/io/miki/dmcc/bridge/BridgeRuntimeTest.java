@@ -307,7 +307,7 @@ final class BridgeRuntimeTest {
         CountDownLatch firstDisconnected = new CountDownLatch(1);
         CountDownLatch secondDisconnected = new CountDownLatch(1);
         AtomicInteger secondPeerPackets = new AtomicInteger();
-        BridgeRuntime runtime = new BridgeRuntime(() -> new BridgeConnection() {
+        BridgeConnection firstPeer = new BridgeConnection() {
             @Override public void connect() { firstConnected.countDown(); }
             @Override public void send(ProtocolEnvelope envelope) throws IOException {
                 firstSendStarted.countDown();
@@ -322,7 +322,8 @@ final class BridgeRuntimeTest {
                 firstDisconnected.await();
             }
             @Override public void close() { firstDisconnected.countDown(); }
-        }, 1, 1);
+        };
+        BridgeRuntime runtime = new BridgeRuntime(() -> firstPeer, 1, 1);
         runtime.start();
         try {
             assertTrue(firstConnected.await(2, TimeUnit.SECONDS));
@@ -344,6 +345,9 @@ final class BridgeRuntimeTest {
             assertTrue(stale.isCompletedExceptionally());
             releaseFirstSend.countDown();
             assertTrue(secondConnected.await(2, TimeUnit.SECONDS));
+            var lateReply = runtime.sendRequired(new ProtocolEnvelope(
+                1, "log_response", "survival", "old-request", java.util.Map.of()), firstPeer);
+            assertTrue(lateReply.isCompletedExceptionally());
             runtime.sendRequired(new ProtocolEnvelope(
                 1, "current", "survival", null, java.util.Map.of()
             )).get(2, TimeUnit.SECONDS);

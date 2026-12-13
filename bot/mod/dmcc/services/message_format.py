@@ -79,7 +79,7 @@ def _safe_url(value: object) -> str:
         return ""
     if parsed.scheme.lower() not in {"https", "http"} or not parsed.hostname or parsed.username or parsed.password:
         return ""
-    return _clean(value, 300)
+    return value if len(value) <= 300 and not any(ch.isspace() for ch in value) and not _CONTROL.search(value) else ""
 
 
 def render_extras(
@@ -94,8 +94,8 @@ def render_extras(
     parts: list[str] = []
     for filename, url in tuple(attachments)[:5]:
         name, link = _clean(filename, 80), _safe_url(url)
-        if link:
-            parts.append(f"<image> {name or 'file'} — {link}")
+        if name or link:
+            parts.append(f"<image> {name or 'file'}" + (f" — {link}" if link else ""))
     for sticker in tuple(stickers)[:3]:
         name = _clean(sticker, 80)
         if name:
@@ -114,4 +114,11 @@ def render_extras(
         if q:
             answers = ", ".join(_clean(opt, 40) for opt in tuple(options)[:10] if isinstance(opt, str))
             parts.append(f"Poll: {q}" + (f" [{answers}]" if answers else ""))
-    return "\n".join(parts)[:_MAX_OUTPUT]
+    output: list[str] = []
+    remaining = _MAX_OUTPUT
+    for part in parts:
+        width = len(part) + bool(output)
+        if width <= remaining:
+            output.append(part)
+            remaining -= width
+    return "\n".join(output)

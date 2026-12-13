@@ -68,6 +68,7 @@ class _Runtime:
     nicknames: NicknameSyncService | None = None
     release_updates: ReleaseUpdateService | None = None
     op_sync: OpSyncService | None = None
+    avatars: AvatarRefreshService | None = None
 
 
 _loaded_modules: weakref.WeakKeyDictionary[object, _Runtime] = weakref.WeakKeyDictionary()
@@ -124,6 +125,7 @@ async def setup(bot, *, settings_registry=None, state_path: Path | None = None) 
     op_sync: OpSyncService | None = None
     preview_user_relay = None
     preview_inbound_relay = None
+    avatars = None
     preview_cross_server_relay = None
     private_relay = (
         DmPrivateMessageService(
@@ -156,10 +158,9 @@ async def setup(bot, *, settings_registry=None, state_path: Path | None = None) 
         if settings.cross_server_relay:
             preview_cross_server_relay = CrossServerRelayService(
                 gateway,
-                lambda: tuple(
-                    connection.server_id
-                    for connection in gateway.manager.all()
-                    if connection.server_id is not None
+                lambda source: tuple(
+                    server_id for server_id in state.shared_group_members(source)
+                    if gateway.manager.get(server_id) is not None
                 ),
                 event_types=settings.cross_server_events,
                 features=settings.v3_features,
@@ -176,11 +177,16 @@ async def setup(bot, *, settings_registry=None, state_path: Path | None = None) 
         if settings.console_stream.enabled:
             console = ConsoleStreamService(
                 settings.console_stream,
-                BridgeRequestService(gateway.requests),
+                BridgeRequestService(gateway.requests, final_log_frame_bytes=settings.frame_max_bytes),
                 gateway.manager,
                 DiscordDeliveryAdapter(bot),
                 cursor_path=state_path.parent / "console_cursors.json",
+                server_labels={
+                    server_id: profile.label if (profile := settings.presentation.servers.get(server_id)) else server_id
+                    for server_id in settings.console_stream.servers
+                },
             )
+            gateway.relay.subscribe(console.on_event)
             console.start()
         if hasattr(bot, "add_cog"):
             user_cog, owner_cog = _build_cogs(
@@ -193,19 +199,19 @@ async def setup(bot, *, settings_registry=None, state_path: Path | None = None) 
                 settings,
                 controls,
                 nicknames,
-                release_updates,
                 private_relay,
             )
             preview_user_relay = user_cog._relay
-            preview_inbound_relay = MinecraftDiscordRelayService(
-                state, DiscordDeliveryAdapter(bot), settings.presentation,
-                features=settings.v3_features,
-                avatars=AvatarRefreshService(
+            avatars = AvatarRefreshService(
                     enabled=settings.avatar_refresh.enabled,
                     source=settings.avatar_refresh.source,
                     source_server_id=settings.avatar_refresh.source_server_id,
                     cache_ttl_seconds=settings.avatar_refresh.cache_ttl_seconds,
-                ),
+                    provider=settings.avatar_refresh.provider,
+            )
+            preview_inbound_relay = MinecraftDiscordRelayService(
+                state, DiscordDeliveryAdapter(bot), settings.presentation,
+                features=settings.v3_features, avatars=avatars,
             )
             discord_queue = DiscordEventQueue(preview_inbound_relay)
             discord_queue.start()
@@ -228,12 +234,14 @@ async def setup(bot, *, settings_registry=None, state_path: Path | None = None) 
             await monitor.close()
         if discord_queue is not None:
             await discord_queue.close()
+        if avatars is not None:
+            await avatars.close()
         await _remove_cogs(bot, tuple(reversed(added_cogs)))
         await gateway.close()
         for client in panel_clients:
             await client.close()
         raise
-    _loaded_modules[bot] = _Runtime(gateway, tuple(added_cogs), panel_clients, discord_queue, monitor, updates, console, nicknames, release_updates, op_sync)
+    _loaded_modules[bot] = _Runtime(gateway, tuple(added_cogs), panel_clients, discord_queue, monitor, updates, console, nicknames, release_updates, op_sync, avatars)
     setattr(bot, "dmcc_gateway", gateway)
 
     async def refresh_preview_features() -> bool:
@@ -284,6 +292,8 @@ async def teardown(bot) -> None:
             await runtime.monitor.close()
         if runtime.discord_queue is not None:
             await runtime.discord_queue.close()
+        if runtime.avatars is not None:
+            await runtime.avatars.close()
         await runtime.gateway.close()
         for client in runtime.panel_clients:
             await client.close()
@@ -303,13 +313,13 @@ def _build_cogs(
     settings: DmccSettings,
     controls,
     nicknames: NicknameSyncService | None = None,
-    release_updates: ReleaseUpdateService | None = None,
     private_relay: DmPrivateMessageService | None = None,
 ) -> tuple[DmccUserCog, DmccOwnerCog]:
     catalog = CommandCatalog(DmccMode(settings.mode))
     servers = ServerRegistry(settings.servers)
     info = InfoService(gateway, state, catalog)
     bridge = BridgeRequestService(gateway.requests)
+    power = PowerService(servers, controls)
     user = DmccUserCog(
         bot,
         relay=DiscordRelayService(
@@ -324,9 +334,13 @@ def _build_cogs(
         autocomplete=AutocompleteService(gateway.requests),
         nicknames=nicknames,
         mentions=MinecraftMentionService(settings.mentions, state, links, gateway),
-        release_updates=release_updates,
         private_messages=private_relay,
         console_config=settings.console_stream,
+        server_labels={
+            **{server.server_id: server.server_id for server in settings.servers},
+            **{server: profile.label for server, profile in settings.presentation.servers.items()},
+        },
+        account_commands=settings.account_discord_commands,
         proxy_whitelist=ProxyWhitelistService(
             gateway.requests,
             settings.proxy_whitelist.server_id if settings.proxy_whitelist.enabled else None,
@@ -338,7 +352,7 @@ def _build_cogs(
         mappings=ChannelMappingService(state),
         bridge=bridge,
         status=StatusQueryService(servers, gateway.manager, controls),
-        power=PowerService(servers, controls),
+        power=power,
     )
     return user, owner
 

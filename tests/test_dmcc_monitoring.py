@@ -74,6 +74,30 @@ def _config(**options):
     }, {"survival"})
 
 
+def test_default_mspt_threshold_is_50():
+    async def check():
+        config = MonitoringConfig.from_mapping({
+            "enabled": True,
+            "alert_duration_seconds": 0,
+            "servers": {"survival": {"label": "生存服", "alert_channel_id": "111111111111111111"}},
+        }, {"survival"})
+        assert config.servers["survival"].mspt_threshold == 50
+        bot = FakeBot()
+        monitor = MonitoringService(bot, FakeManager(), config)
+        channel = bot.channels["111111111111111111"]
+        for mspt in (10.82, 50.0, 150.0):
+            await monitor.on_event(MinecraftEvent("server_metrics", "survival", {
+                "mspt": mspt, "tps": min(20.0, 1000 / mspt),
+                "online_players": 1, "max_players": 20,
+            }))
+            await monitor.run_once()
+            if mspt <= 50:
+                assert channel.sent == []
+        assert len(channel.sent) == 1
+        assert channel.sent[0][0] == "[生存服] **伺服器 MSPT (150.00) 高於 50！**"
+    asyncio.run(check())
+
+
 def test_bad_settings_fail_closed():
     for raw in [
         {"enabled": "true"},
@@ -106,7 +130,7 @@ def test_monitor_alert_recovery_presence_and_changed_only_edits():
         await monitor.on_event(event(50.0))
         await monitor.run_once()
         assert len(bot.channels["111111111111111111"].sent) == 1
-        assert "MSPT" in bot.channels["111111111111111111"].sent[0][0]
+        assert bot.channels["111111111111111111"].sent[0][0] == "[生存服] **伺服器 MSPT (50.00) 高於 45！**"
         await monitor.run_once()
         assert len(bot.channels["111111111111111111"].sent) == 1
         assert len(bot.channels["222222222222222222"].edits) == 1  # Discord channel edits have a cooldown.

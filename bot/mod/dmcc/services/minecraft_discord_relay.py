@@ -53,7 +53,7 @@ class MinecraftDiscordRelayService:
             self._presentation = presentation
 
     async def forward(self, event: MinecraftEvent) -> bool:
-        if self._avatars is not None and event.type in {"proxy_player_login", "player_join"}:
+        if self._avatars is not None and event.type in {"proxy_player_login", "player_join", "player_chat"}:
             await self._avatars.observe(event)
             if event.type == "proxy_player_login":
                 return False
@@ -149,7 +149,7 @@ def _legacy_content(event: MinecraftEvent) -> str | None:
     if event.type == "server_started":
         return "**Minecraft server started**"
     if event.type == "server_stopping":
-        return "**Minecraft server stopping**"
+        return "**Minecraft 伺服器已關閉**"
     if event.type == "player_gamemode":
         game_mode = event.data.get("game_mode")
         if not isinstance(player_name, str) or not player_name.strip() or not isinstance(game_mode, str) or not game_mode.strip():

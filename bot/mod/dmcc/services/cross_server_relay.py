@@ -31,12 +31,12 @@ class CrossServerRelayService:
     def __init__(
         self,
         gateway: _MinecraftMessageSender,
-        online_server_ids: Callable[[], tuple[str, ...]],
+        online_group_members: Callable[[str], tuple[str, ...]],
         *, event_types: frozenset[str] | set[str] = frozenset({"player_chat"}),
         features: V3FeatureConfig | None = None,
     ) -> None:
         self._gateway = gateway
-        self._online_server_ids = online_server_ids
+        self._online_group_members = online_group_members
         self._event_types = frozenset(event_types)
         self._features = features or V3FeatureConfig()
 
@@ -44,7 +44,7 @@ class CrossServerRelayService:
         self._features = features
 
     async def forward(self, event: MinecraftEvent) -> bool:
-        """Relay one valid player chat event to every peer other than its source."""
+        """Relay a valid event to online peers in the source's shared group."""
 
         if event.type not in self._event_types:
             return False
@@ -97,7 +97,7 @@ class CrossServerRelayService:
                 hyperlinks=flags["hyperlinks"],
             )
         delivered = False
-        for server_id in self._online_server_ids():
+        for server_id in self._online_group_members(event.server_id):
             if server_id == event.server_id:
                 continue
             try:
